@@ -59,6 +59,12 @@ abstract class BackendSymbols(irBuiltIns: IrBuiltIns) : PreSerializationSymbols.
 
     abstract val getProgressionLastElementByReturnType: Map<IrClassifierSymbol, IrSimpleFunctionSymbol>
 
+    open val remainderUnsignedByType: Map<IrClassifierSymbol, IrSimpleFunctionSymbol>
+        get() = emptyMap()
+
+    val uintRemainderFunction: IrSimpleFunctionSymbol? by CallableIds.uintRemainder.functionSymbolOrNull()
+    val ulongRemainderFunction: IrSimpleFunctionSymbol? by CallableIds.ulongRemainder.functionSymbolOrNull()
+
     val toUIntByExtensionReceiver: Map<IrClassifierSymbol, IrSimpleFunctionSymbol> by CallableIds.toUIntExtension.functionSymbolAssociatedBy {
         it.parameters.firstOrNull { it.kind == IrParameterKind.ExtensionReceiver }?.type?.classifierOrFail
             ?: error("Expected extension receiver for ${it.render()}")
@@ -187,6 +193,8 @@ private object CallableIds {
     private val Name.baseCallableId: CallableId get() = CallableId(StandardNames.BUILT_INS_PACKAGE_FQ_NAME, this)
     val toUIntExtension: CallableId = OperatorNameConventions.TO_UINT.baseCallableId
     val toULongExtension: CallableId = OperatorNameConventions.TO_ULONG.baseCallableId
+    val uintRemainder: CallableId = Name.identifier("uintRemainder").baseCallableId
+    val ulongRemainder: CallableId = Name.identifier("ulongRemainder").baseCallableId
 
     val extensionToString: CallableId = OperatorNameConventions.TO_STRING.baseCallableId
     val extensionStringPlus: CallableId = OperatorNameConventions.PLUS.baseCallableId

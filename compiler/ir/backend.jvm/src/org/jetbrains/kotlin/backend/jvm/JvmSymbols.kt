@@ -969,6 +969,11 @@ class JvmSymbols(
     val remainderUnsignedLong: IrSimpleFunctionSymbol = javaLangLong.functionByName("remainderUnsigned")
     val toUnsignedStringLong: IrSimpleFunctionSymbol = javaLangLong.functionByName("toUnsignedString")
 
+    override val remainderUnsignedByType: Map<IrClassifierSymbol, IrSimpleFunctionSymbol> = mapOf(
+        irBuiltIns.intClass to remainderUnsignedInt,
+        irBuiltIns.longClass to remainderUnsignedLong,
+    )
+
     private val unsignedArrayClasses: List<IrClassSymbol> =
         StandardClassIds.elementTypeByUnsignedArrayType.keys.mapNotNull { it.classSymbolOrNull() }
 

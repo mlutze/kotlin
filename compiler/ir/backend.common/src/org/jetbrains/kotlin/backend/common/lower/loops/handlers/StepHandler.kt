@@ -28,7 +28,9 @@ import kotlin.math.absoluteValue
 
 /** Builds a [HeaderInfo] for progressions built using the `step` extension function. */
 internal class StepHandler(
-    private val context: CommonBackendContext, private val visitor: HeaderInfoBuilder
+    private val context: CommonBackendContext,
+    private val visitor: HeaderInfoBuilder,
+    private val recalculateTopLevelLast: Boolean = true,
 ) : HeaderInfoHandler<IrCall, ProgressionType> {
     override fun matchIterable(expression: IrCall): Boolean {
         val callee = expression.symbol.owner
@@ -38,13 +40,23 @@ internal class StepHandler(
                 callee.kotlinFqName == FqName("kotlin.ranges.step")
     }
 
+    override fun handle(expression: IrCall, iteratorCall: IrCall?, data: ProgressionType, scopeOwner: IrSymbol): HeaderInfo? =
+        if ((iteratorCall == null || matchIteratorCall(iteratorCall)) && matchIterable(expression)) {
+            build(expression, data, scopeOwner, recalculateLast = recalculateTopLevelLast || iteratorCall == null)
+        } else {
+            null
+        }
+
     override fun build(expression: IrCall, data: ProgressionType, scopeOwner: IrSymbol): HeaderInfo? =
+        build(expression, data, scopeOwner, recalculateLast = true)
+
+    private fun build(expression: IrCall, data: ProgressionType, scopeOwner: IrSymbol, recalculateLast: Boolean): HeaderInfo? =
         with(context.createIrBuilder(scopeOwner, expression.startOffset, expression.endOffset)) {
             // Retrieve the HeaderInfo from the underlying progression (if any).
             var nestedInfo = expression.arguments[0]!!.accept(visitor, null) as? ProgressionHeaderInfo
                 ?: return null
 
-            if (!nestedInfo.isLastInclusive) {
+            if (recalculateLast && !nestedInfo.isLastInclusive) {
                 // To compute the new "last" value for a stepped progression (see call to getProgressionLastElement() below) where the
                 // underlying progression is last-exclusive, we must decrement the nested "last" by the step. However, this can cause
                 // underflow if "last" is MIN_VALUE. We will not support fully optimizing this scenario (e.g., `for (i in A until B step C`)
@@ -191,8 +203,11 @@ internal class StepHandler(
             //           getProgressionLastElement(1, 10, 2),
             //         3),
             //       2)
-            val recalculatedLast =
+            val recalculatedLast = if (recalculateLast) {
                 callGetProgressionLastElementIfNecessary(data, nestedFirstExpression, nestedLastExpression, finalStepExpression)
+            } else {
+                nestedLastExpression.shallowCopy()
+            }
 
             // Consider the following for-loop:
             //
@@ -276,6 +291,7 @@ internal class StepHandler(
                 first = nestedFirstExpression.shallowCopy(),
                 last = recalculatedLast,
                 step = finalStepExpression.shallowCopy(),
+                isLastInclusive = nestedInfo.isLastInclusive,
                 isReversed = nestedInfo.isReversed,
                 additionalStatements = additionalStatements,
                 direction = nestedInfo.direction

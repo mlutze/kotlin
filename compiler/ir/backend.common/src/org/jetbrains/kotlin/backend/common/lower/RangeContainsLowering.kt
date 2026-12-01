@@ -17,15 +17,22 @@ import org.jetbrains.kotlin.ir.IrStatement
 import org.jetbrains.kotlin.ir.builders.andand
 import org.jetbrains.kotlin.ir.builders.irBlock
 import org.jetbrains.kotlin.ir.builders.irCall
+import org.jetbrains.kotlin.ir.builders.irCallOp
+import org.jetbrains.kotlin.ir.builders.irEquals
 import org.jetbrains.kotlin.ir.builders.irInt
+import org.jetbrains.kotlin.ir.builders.irLong
 import org.jetbrains.kotlin.ir.declarations.IrClass
 import org.jetbrains.kotlin.ir.declarations.IrDeclaration
 import org.jetbrains.kotlin.ir.declarations.IrParameterKind
 import org.jetbrains.kotlin.ir.declarations.IrSymbolOwner
+import org.jetbrains.kotlin.ir.declarations.IrVariable
 import org.jetbrains.kotlin.ir.expressions.IrBody
 import org.jetbrains.kotlin.ir.expressions.IrCall
+import org.jetbrains.kotlin.ir.expressions.IrConst
 import org.jetbrains.kotlin.ir.expressions.IrExpression
+import org.jetbrains.kotlin.ir.expressions.IrGetValue
 import org.jetbrains.kotlin.ir.expressions.IrStatementOrigin
+import org.jetbrains.kotlin.ir.expressions.impl.IrCallImpl
 import org.jetbrains.kotlin.ir.symbols.IrSymbol
 import org.jetbrains.kotlin.ir.types.*
 import org.jetbrains.kotlin.ir.util.*
@@ -55,11 +62,18 @@ private class Transformer(
     private val headerInfoBuilder = RangeHeaderInfoBuilder(context, this::getScopeOwnerSymbol)
     fun getScopeOwnerSymbol() = currentScope?.scope?.scopeOwnerSymbol ?: container.symbol
 
-    private fun matchStdlibExtensionContainsCall(expression: IrCall): Boolean {
+    private fun matchClosedRangeExtensionContainsCall(expression: IrCall): Boolean {
         val callee = expression.symbol.owner
         return callee.hasShape(extensionReceiver = true, regularParameters = 1) &&
                 callee.parameters[0].type.isSubtypeOfClass(context.symbols.closedRange) &&
                 callee.kotlinFqName == FqName("kotlin.ranges.${OperatorNameConventions.CONTAINS}")
+    }
+
+    private fun matchIterableExtensionContainsCall(expression: IrCall): Boolean {
+        val callee = expression.symbol.owner
+        return callee.hasShape(extensionReceiver = true, regularParameters = 1) &&
+                callee.parameters[0].type.classOrNull == context.irBuiltIns.iterableClass &&
+                callee.kotlinFqName == FqName("kotlin.collections.${OperatorNameConventions.CONTAINS}")
     }
 
     override fun visitCall(expression: IrCall): IrExpression {
@@ -82,10 +96,8 @@ private class Transformer(
         }
 
         val hasExtensionReceiver = expression.symbol.owner.parameters.any { it.kind == IrParameterKind.ExtensionReceiver }
-        if (hasExtensionReceiver && !matchStdlibExtensionContainsCall(expression)) {
-            // We can only optimize calls to the stdlib extension functions and not a user-defined extension.
-            // TODO: This breaks the optimization for *Range.reversed().contains(). The function called there is the extension function
-            // Iterable.contains(). Figure out if we can safely match on that as well.
+        val isIterableContains = hasExtensionReceiver && matchIterableExtensionContainsCall(expression)
+        if (hasExtensionReceiver && !isIterableContains && !matchClosedRangeExtensionContainsCall(expression)) {
             return super.visitCall(expression)
         }
 
@@ -99,6 +111,11 @@ private class Transformer(
         if (argument.type.isNullable()) {
             // There are stdlib extension functions that return false for null arguments, e.g., IntRange.contains(Int?). We currently
             // do not optimize such calls.
+            return super.visitCall(expression)
+        }
+        if (isIterableContains &&
+            (headerInfo !is ProgressionHeaderInfo || argument.type.classOrNull != headerInfo.progressionType.elementClass.symbol)
+        ) {
             return super.visitCall(expression)
         }
 
@@ -120,10 +137,14 @@ private class Transformer(
 
         val lower: IrExpression
         val upper: IrExpression
+        val isLowerInclusive: Boolean
         val isUpperInclusive: Boolean
         val shouldUpperComeFirst: Boolean
         val useCompareTo: Boolean
         val isNumericRange: Boolean
+        var progressionType: ProgressionType? = null
+        var positiveStep: IrExpression? = null
+        var isIncreasing = true
         val additionalStatements = mutableListOf<IrStatement>()
 
         when (headerInfo) {
@@ -136,13 +157,15 @@ private class Transformer(
                     is IndexedGetHeaderInfo -> error("Unexpected IndexedGetHeaderInfo returned by RangeHeaderInfoBuilder")
                 }
 
-                // TODO: Optimize contains() for progressions with |step| > 1 or unknown step and/or direction. These are also not optimized
-                // in the old JVM backend. contains(x) for a stepped progression returns true if it is one of the elements/steps in the
-                // progression. e.g., `4 in 0..10 step 2` is true, and `3 in 0..10 step 2` is false. This requires an additional condition
-                // with a modulo.
+                progressionType = headerInfo.progressionType
+                val stepClass = headerInfo.progressionType.stepClass
+                val isLongStep = stepClass.symbol == context.irBuiltIns.longClass
+
                 when (headerInfo.direction) {
                     ProgressionDirection.INCREASING -> {
-                        if (headerInfo.step.constLongValue != 1L) return null
+                        val resolvedStep = resolvePositiveStep(headerInfo.step, stepClass, isLongStep, negate = false)
+                        if (!resolvedStep.isValid) return null
+                        positiveStep = resolvedStep.nonUnitStep
 
                         // There are 2 cases for an optimizable range with INCREASING direction:
                         //   1. `X in A..B`:
@@ -153,10 +176,15 @@ private class Transformer(
                         //      Expression for `upper/B` should come first.
                         lower = headerInfo.first
                         upper = headerInfo.last
+                        isLowerInclusive = true
+                        isUpperInclusive = headerInfo.isLastInclusive
                         shouldUpperComeFirst = headerInfo.isReversed
+                        isIncreasing = true
                     }
                     ProgressionDirection.DECREASING -> {
-                        if (headerInfo.step.constLongValue != -1L) return null
+                        val resolvedStep = resolvePositiveStep(headerInfo.step, stepClass, isLongStep, negate = true)
+                        if (!resolvedStep.isValid) return null
+                        positiveStep = resolvedStep.nonUnitStep
 
                         // There are 2 cases for an optimizable range with DECREASING direction:
                         //   1. `X in B downTo A`:
@@ -167,19 +195,22 @@ private class Transformer(
                         //      Expression for `lower/A` should come first.
                         lower = headerInfo.last
                         upper = headerInfo.first
+                        isLowerInclusive = headerInfo.isLastInclusive
+                        isUpperInclusive = true
                         shouldUpperComeFirst = !headerInfo.isReversed
+                        isIncreasing = false
                     }
                     ProgressionDirection.UNKNOWN -> return null
                 }
 
                 // `compareTo` must be used for UInt/ULong; they don't have intrinsic comparison operators.
                 useCompareTo = headerInfo.progressionType is UnsignedProgressionType
-                isUpperInclusive = headerInfo.isLastInclusive
                 isNumericRange = true
             }
             is FloatingPointRangeHeaderInfo -> {
                 lower = headerInfo.start
                 upper = headerInfo.endInclusive
+                isLowerInclusive = true
                 isUpperInclusive = true
                 shouldUpperComeFirst = false
                 useCompareTo = false
@@ -188,6 +219,7 @@ private class Transformer(
             is ComparableRangeInfo -> {
                 lower = headerInfo.start
                 upper = headerInfo.endInclusive
+                isLowerInclusive = true
                 isUpperInclusive = true
                 shouldUpperComeFirst = false
                 useCompareTo = true
@@ -242,13 +274,20 @@ private class Transformer(
             arg = arg.castIfNecessary(comparisonClass)
         }
 
+        val lowerType = lower.type
+        val upperType = upper.type
+        val lowerConst = lower.constLongValue
+        val upperConst = upper.constLongValue
+
         val [argVar, argExpression] = createTemporaryVariableIfNecessary(arg, "containsArg")
         var lowerExpression: IrExpression
         var upperExpression: IrExpression
         val useLowerClauseOnLeftSide: Boolean
         if (argVar != null) {
-            val [lowerVar, tmpLowerExpression] = createTemporaryVariableIfNecessary(lower, "containsLower")
-            val [upperVar, tmpUpperExpression] = createTemporaryVariableIfNecessary(upper, "containsUpper")
+            val lowerToCache = if (positiveStep != null && isIncreasing) lower.castIfNecessary(comparisonClass) else lower
+            val upperToCache = if (positiveStep != null && !isIncreasing) upper.castIfNecessary(comparisonClass) else upper
+            val [lowerVar, tmpLowerExpression] = createTemporaryVariableIfNecessary(lowerToCache, "containsLower")
+            val [upperVar, tmpUpperExpression] = createTemporaryVariableIfNecessary(upperToCache, "containsUpper")
             if (shouldUpperComeFirst) {
                 additionalStatements.addIfNotNull(upperVar)
                 additionalStatements.addIfNotNull(lowerVar)
@@ -259,6 +298,42 @@ private class Transformer(
             lowerExpression = tmpLowerExpression.shallowCopy()
             upperExpression = tmpUpperExpression.shallowCopy()
             useLowerClauseOnLeftSide = true
+        } else if (positiveStep != null) {
+            val lowerToCache = if (isIncreasing) lower.castIfNecessary(comparisonClass) else lower
+            val upperToCache = if (!isIncreasing) upper.castIfNecessary(comparisonClass) else upper
+            val bothHaveSideEffects = lowerToCache.canHaveSideEffects && upperToCache.canHaveSideEffects
+            if (shouldUpperComeFirst) {
+                val [upperVar, tmpUpperExpression] = if (!isIncreasing || bothHaveSideEffects) {
+                    createTemporaryVariableIfNecessary(upperToCache, "containsUpper")
+                } else {
+                    Pair(null, upperToCache)
+                }
+                val [lowerVar, tmpLowerExpression] = if (isIncreasing) {
+                    createTemporaryVariableIfNecessary(lowerToCache, "containsLower")
+                } else {
+                    Pair(null, lowerToCache)
+                }
+                additionalStatements.addIfNotNull(upperVar)
+                additionalStatements.addIfNotNull(lowerVar)
+                lowerExpression = tmpLowerExpression
+                upperExpression = tmpUpperExpression
+            } else {
+                val [lowerVar, tmpLowerExpression] = if (isIncreasing || bothHaveSideEffects) {
+                    createTemporaryVariableIfNecessary(lowerToCache, "containsLower")
+                } else {
+                    Pair(null, lowerToCache)
+                }
+                val [upperVar, tmpUpperExpression] = if (!isIncreasing) {
+                    createTemporaryVariableIfNecessary(upperToCache, "containsUpper")
+                } else {
+                    Pair(null, upperToCache)
+                }
+                additionalStatements.addIfNotNull(lowerVar)
+                additionalStatements.addIfNotNull(upperVar)
+                lowerExpression = tmpLowerExpression
+                upperExpression = tmpUpperExpression
+            }
+            useLowerClauseOnLeftSide = !upperExpression.canHaveSideEffects
         } else if (lower.canHaveSideEffects && upper.canHaveSideEffects) {
             if (shouldUpperComeFirst) {
                 val [upperVar, tmpUpperExpression] = createTemporaryVariableIfNecessary(upper, "containsUpper")
@@ -276,7 +351,7 @@ private class Transformer(
         } else {
             lowerExpression = lower
             upperExpression = upper
-            useLowerClauseOnLeftSide = true
+            useLowerClauseOnLeftSide = !upper.canHaveSideEffects
         }
         additionalStatements.addIfNotNull(argVar)
 
@@ -285,7 +360,11 @@ private class Transformer(
             upperExpression = upperExpression.castIfNecessary(comparisonClass)
         }
 
-        val lowerCompFun = builtIns.lessOrEqualFunByOperandType.getValue(if (useCompareTo) builtIns.intClass else comparisonClass.symbol)
+        val lowerCompFun = if (isLowerInclusive) {
+            builtIns.lessOrEqualFunByOperandType
+        } else {
+            builtIns.lessFunByOperandType
+        }.getValue(if (useCompareTo) builtIns.intClass else comparisonClass.symbol)
         val upperCompFun = if (isUpperInclusive) {
             builtIns.lessOrEqualFunByOperandType
         } else {
@@ -297,6 +376,9 @@ private class Transformer(
                     (!isNumericRange || it.parameters[1].type == comparisonClass.defaultType)
         } ?: return null
 
+        val lowerBoundArg = if (positiveStep != null && isIncreasing) lowerExpression.shallowCopy() else lowerExpression
+        val upperBoundArg = if (positiveStep != null && !isIncreasing) upperExpression.shallowCopy() else upperExpression
+
         // contains() function for ComparableRange is implemented as `value >= start && value <= endInclusive` (`value` is the argument).
         // Therefore the dispatch receiver for the compareTo() calls should be the argument. This is important since the implementation
         // for compareTo() may have side effects dependent on which expressions are the receiver and argument
@@ -306,12 +388,12 @@ private class Transformer(
                 arguments[0] = irInt(0)
                 arguments[1] = irCall(compareToFun).apply {
                     arguments[0] = argExpression.shallowCopy()
-                    arguments[1] = lowerExpression
+                    arguments[1] = lowerBoundArg
                 }
             }
         } else {
             irCall(lowerCompFun).apply {
-                arguments[0] = lowerExpression
+                arguments[0] = lowerBoundArg
                 arguments[1] = argExpression.shallowCopy()
             }
         }
@@ -319,22 +401,46 @@ private class Transformer(
             irCall(upperCompFun).apply {
                 arguments[0] = irCall(compareToFun).apply {
                     arguments[0] = argExpression.shallowCopy()
-                    arguments[1] = upperExpression
+                    arguments[1] = upperBoundArg
                 }
                 arguments[1] = irInt(0)
             }
         } else {
             irCall(upperCompFun).apply {
                 arguments[0] = argExpression.shallowCopy()
-                arguments[1] = upperExpression
+                arguments[1] = upperBoundArg
             }
         }
 
-        val contains = context.andand(
+        val boundsCheck = context.andand(
             if (useLowerClauseOnLeftSide) lowerClause else upperClause,
             if (useLowerClauseOnLeftSide) upperClause else lowerClause,
             origin
         )
+        val contains = if (positiveStep != null) {
+            val firstExpression = (if (isIncreasing) lowerExpression else upperExpression).shallowCopy()
+            val nonOverflowingSignedDiff = isNonOverflowingSignedDiff(
+                progressionType!!,
+                lowerType,
+                upperType,
+                lowerConst,
+                upperConst,
+                isLowerInclusive,
+                isUpperInclusive,
+            )
+            val stepClause = buildStepClause(
+                progressionType,
+                comparisonClass,
+                argExpression.shallowCopy(),
+                firstExpression,
+                positiveStep,
+                isIncreasing,
+                nonOverflowingSignedDiff,
+            ) ?: return null
+            context.andand(boundsCheck, stepClause, origin)
+        } else {
+            boundsCheck
+        }
         return if (additionalStatements.isEmpty()) {
             contains
         } else {
@@ -383,6 +489,167 @@ private class Transformer(
 
     private fun UnsignedType?.isPromotableToUInt(): Boolean =
         this == UnsignedType.UINT || this == UnsignedType.USHORT || this == UnsignedType.UBYTE
+
+    private class ResolvedStep(val isValid: Boolean, val nonUnitStep: IrExpression?)
+
+    private fun DeclarationIrBuilder.resolvePositiveStep(
+        step: IrExpression,
+        stepClass: IrClass,
+        isLongStep: Boolean,
+        negate: Boolean,
+    ): ResolvedStep {
+        var current = step
+        var shouldNegate = negate
+        while (current is IrCall &&
+            current.symbol.owner.name == OperatorNameConventions.UNARY_MINUS &&
+            current.symbol.owner.hasShape(dispatchReceiver = true)
+        ) {
+            current = current.dispatchReceiver!!
+            shouldNegate = !shouldNegate
+        }
+
+        val constVal = current.constLongValueOrImmutableVar()
+        if (constVal != null) {
+            val minStepValue = if (isLongStep) Long.MIN_VALUE else Int.MIN_VALUE.toLong()
+            if (shouldNegate && constVal == minStepValue) return ResolvedStep(isValid = false, nonUnitStep = null)
+            val positiveConst = if (shouldNegate) -constVal else constVal
+            if (positiveConst <= 0L) return ResolvedStep(isValid = false, nonUnitStep = null)
+            if (positiveConst == 1L) return ResolvedStep(isValid = true, nonUnitStep = null)
+            val constExpr = if (isLongStep) irLong(positiveConst) else irInt(positiveConst.toInt())
+            return ResolvedStep(isValid = true, nonUnitStep = constExpr)
+        }
+
+        val expr = if (shouldNegate) current.shallowCopy().negate() else current.shallowCopy()
+        return ResolvedStep(isValid = true, nonUnitStep = expr.castIfNecessary(stepClass))
+    }
+
+    private fun IrExpression.constLongValueOrImmutableVar(): Long? =
+        constLongValue ?: ((this as? IrGetValue)?.symbol?.owner as? IrVariable)
+            ?.takeIf { !it.isVar }
+            ?.initializer
+            ?.constLongValue
+
+    private fun isNonOverflowingSignedDiff(
+        progressionType: ProgressionType,
+        lowerType: IrType,
+        upperType: IrType,
+        lowerConst: Long?,
+        upperConst: Long?,
+        isLowerInclusive: Boolean,
+        isUpperInclusive: Boolean,
+    ): Boolean {
+        if (progressionType is UnsignedProgressionType) return false
+        if ((lowerType.isByte() || lowerType.isShort()) && (upperType.isByte() || upperType.isShort())) return true
+        if (lowerConst != null && (lowerConst >= 0L || (!isLowerInclusive && lowerConst == -1L))) return true
+        if (upperConst != null && (upperConst < 0L || (!isUpperInclusive && upperConst == 0L))) return true
+        return false
+    }
+
+    private fun IrExpression.toSignedStepType(stepClass: IrClass): IrExpression {
+        val sourceType = type
+        val targetType = stepClass.defaultType
+        if (sourceType == targetType) return this
+        if (this is IrConst) return castIfNecessary(stepClass)
+        val unsafeCoerce = context.symbols.unsafeCoerceIntrinsic
+        return if (unsafeCoerce != null) {
+            IrCallImpl(
+                startOffset, endOffset, targetType,
+                unsafeCoerce,
+                typeArgumentsCount = 2
+            ).apply {
+                typeArguments[0] = sourceType
+                typeArguments[1] = targetType
+                arguments[0] = this@toSignedStepType
+            }
+        } else {
+            castIfNecessary(stepClass)
+        }
+    }
+
+    private fun DeclarationIrBuilder.buildStepClause(
+        progressionType: ProgressionType,
+        comparisonClass: IrClass,
+        argExpression: IrExpression,
+        firstExpression: IrExpression,
+        positiveStep: IrExpression,
+        isIncreasing: Boolean,
+        isNonOverflowingSignedDiff: Boolean,
+    ): IrExpression? {
+        val builtIns = this@Transformer.context.irBuiltIns
+        val symbols = this@Transformer.context.symbols
+        val stepClass = progressionType.stepClass
+        val isLongStep = stepClass.symbol == builtIns.longClass
+
+        val diff = if (comparisonClass.symbol == builtIns.charClass) {
+            val minusFun = builtIns.charClass.owner.functions.single {
+                it.name == OperatorNameConventions.MINUS &&
+                        it.hasShape(dispatchReceiver = true, regularParameters = 1, parameterTypes = listOf(null, builtIns.charType))
+            }
+            val lhs = if (isIncreasing) argExpression else firstExpression
+            val rhs = if (isIncreasing) firstExpression else argExpression
+            irCallOp(minusFun.symbol, minusFun.returnType, lhs, rhs)
+        } else {
+            val argSigned = argExpression.toSignedStepType(stepClass)
+            val firstSigned = firstExpression.toSignedStepType(stepClass)
+            if (isIncreasing && firstSigned.constLongValue == 0L) {
+                argSigned
+            } else {
+                val minusFun = stepClass.functions.single {
+                    it.name == OperatorNameConventions.MINUS &&
+                            it.hasShape(dispatchReceiver = true, regularParameters = 1, parameterTypes = listOf(null, stepClass.defaultType))
+                }
+                val lhs = if (isIncreasing) argSigned else firstSigned
+                val rhs = if (isIncreasing) firstSigned else argSigned
+                irCallOp(minusFun.symbol, minusFun.returnType, lhs, rhs)
+            }
+        }
+
+        val zeroStep = if (isLongStep) irLong(0L) else irInt(0)
+        val positiveStepConst = positiveStep.constLongValue
+        if (positiveStepConst != null && (positiveStepConst and (positiveStepConst - 1L)) == 0L) {
+            val andFun = stepClass.functions.single {
+                it.name == OperatorNameConventions.AND &&
+                        it.hasShape(dispatchReceiver = true, regularParameters = 1, parameterTypes = listOf(null, stepClass.defaultType))
+            }
+            val mask = if (isLongStep) irLong(positiveStepConst - 1L) else irInt((positiveStepConst - 1L).toInt())
+            return irEquals(irCallOp(andFun.symbol, andFun.returnType, diff, mask), zeroStep)
+        }
+
+        if (comparisonClass.symbol == builtIns.charClass || isNonOverflowingSignedDiff) {
+            val remFun = stepClass.functions.single {
+                it.name == OperatorNameConventions.REM &&
+                        it.hasShape(dispatchReceiver = true, regularParameters = 1, parameterTypes = listOf(null, stepClass.defaultType))
+            }
+            return irEquals(irCallOp(remFun.symbol, remFun.returnType, diff, positiveStep), zeroStep)
+        }
+
+        val remainderUnsignedFun = symbols.remainderUnsignedByType[stepClass.symbol]
+        if (remainderUnsignedFun != null) {
+            val remCall = irCall(remainderUnsignedFun).apply {
+                arguments[0] = diff
+                arguments[1] = positiveStep
+            }
+            return irEquals(remCall, zeroStep)
+        }
+
+        val unsignedRemFun = if (isLongStep) symbols.ulongRemainderFunction else symbols.uintRemainderFunction
+        if (unsignedRemFun != null) {
+            val toUnsignedFun = if (isLongStep) {
+                symbols.toULongByExtensionReceiver.getValue(builtIns.longClass)
+            } else {
+                symbols.toUIntByExtensionReceiver.getValue(builtIns.intClass)
+            }
+            val diffUnsigned = irCall(toUnsignedFun).apply { arguments[0] = diff }
+            val stepUnsigned = irCall(toUnsignedFun).apply { arguments[0] = positiveStep }
+            val remCall = irCall(unsignedRemFun).apply {
+                arguments[0] = diffUnsigned
+                arguments[1] = stepUnsigned
+            }
+            return irEquals(remCall.toSignedStepType(stepClass), zeroStep)
+        }
+
+        return null
+    }
 }
 
 internal open class RangeHeaderInfoBuilder(context: CommonBackendContext, scopeOwnerSymbol: () -> IrSymbol) :
@@ -395,7 +662,8 @@ internal open class RangeHeaderInfoBuilder(context: CommonBackendContext, scopeO
         UntilHandler(context),
         RangeUntilHandler(context),
         DownToHandler(context),
-        RangeToHandler(context)
+        RangeToHandler(context),
+        StepHandler(context, this, recalculateTopLevelLast = false),
     )
 
     override val callHandlers = listOf(
