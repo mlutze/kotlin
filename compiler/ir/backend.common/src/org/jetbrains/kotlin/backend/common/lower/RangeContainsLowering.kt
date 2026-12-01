@@ -24,13 +24,12 @@ import org.jetbrains.kotlin.ir.builders.irLong
 import org.jetbrains.kotlin.ir.declarations.IrClass
 import org.jetbrains.kotlin.ir.declarations.IrDeclaration
 import org.jetbrains.kotlin.ir.declarations.IrParameterKind
+import org.jetbrains.kotlin.ir.declarations.IrSimpleFunction
 import org.jetbrains.kotlin.ir.declarations.IrSymbolOwner
-import org.jetbrains.kotlin.ir.declarations.IrVariable
 import org.jetbrains.kotlin.ir.expressions.IrBody
 import org.jetbrains.kotlin.ir.expressions.IrCall
 import org.jetbrains.kotlin.ir.expressions.IrConst
 import org.jetbrains.kotlin.ir.expressions.IrExpression
-import org.jetbrains.kotlin.ir.expressions.IrGetValue
 import org.jetbrains.kotlin.ir.expressions.IrStatementOrigin
 import org.jetbrains.kotlin.ir.expressions.impl.IrCallImpl
 import org.jetbrains.kotlin.ir.symbols.IrSymbol
@@ -40,6 +39,7 @@ import org.jetbrains.kotlin.ir.util.isNullable
 import org.jetbrains.kotlin.ir.util.isSubtypeOfClass
 import org.jetbrains.kotlin.ir.visitors.transformChildrenVoid
 import org.jetbrains.kotlin.name.FqName
+import org.jetbrains.kotlin.name.Name
 import org.jetbrains.kotlin.util.OperatorNameConventions
 import org.jetbrains.kotlin.utils.addIfNotNull
 
@@ -159,13 +159,12 @@ private class Transformer(
 
                 progressionType = headerInfo.progressionType
                 val stepClass = headerInfo.progressionType.stepClass
-                val isLongStep = stepClass.symbol == context.irBuiltIns.longClass
+                val stepConst = headerInfo.step.constLongValue
 
                 when (headerInfo.direction) {
                     ProgressionDirection.INCREASING -> {
-                        val resolvedStep = resolvePositiveStep(headerInfo.step, stepClass, isLongStep, negate = false)
-                        if (!resolvedStep.isValid) return null
-                        positiveStep = resolvedStep.nonUnitStep
+                        if (stepConst != null && stepConst <= 0L) return null
+                        positiveStep = if (stepConst == 1L) null else headerInfo.step.castIfNecessary(stepClass)
 
                         // There are 2 cases for an optimizable range with INCREASING direction:
                         //   1. `X in A..B`:
@@ -182,9 +181,9 @@ private class Transformer(
                         isIncreasing = true
                     }
                     ProgressionDirection.DECREASING -> {
-                        val resolvedStep = resolvePositiveStep(headerInfo.step, stepClass, isLongStep, negate = true)
-                        if (!resolvedStep.isValid) return null
-                        positiveStep = resolvedStep.nonUnitStep
+                        val minStepValue = if (stepClass.symbol == context.irBuiltIns.longClass) Long.MIN_VALUE else Int.MIN_VALUE.toLong()
+                        if (stepConst != null && (stepConst >= 0L || stepConst == minStepValue)) return null
+                        positiveStep = if (stepConst == -1L) null else headerInfo.step.negate().castIfNecessary(stepClass)
 
                         // There are 2 cases for an optimizable range with DECREASING direction:
                         //   1. `X in B downTo A`:
@@ -274,16 +273,11 @@ private class Transformer(
             arg = arg.castIfNecessary(comparisonClass)
         }
 
-        val lowerType = lower.type
-        val upperType = upper.type
-        val lowerConst = lower.constLongValue
-        val upperConst = upper.constLongValue
-
         val [argVar, argExpression] = createTemporaryVariableIfNecessary(arg, "containsArg")
         var lowerExpression: IrExpression
         var upperExpression: IrExpression
         val useLowerClauseOnLeftSide: Boolean
-        if (argVar != null) {
+        if (argVar != null || positiveStep != null) {
             val lowerToCache = if (positiveStep != null && isIncreasing) lower.castIfNecessary(comparisonClass) else lower
             val upperToCache = if (positiveStep != null && !isIncreasing) upper.castIfNecessary(comparisonClass) else upper
             val [lowerVar, tmpLowerExpression] = createTemporaryVariableIfNecessary(lowerToCache, "containsLower")
@@ -298,42 +292,6 @@ private class Transformer(
             lowerExpression = tmpLowerExpression.shallowCopy()
             upperExpression = tmpUpperExpression.shallowCopy()
             useLowerClauseOnLeftSide = true
-        } else if (positiveStep != null) {
-            val lowerToCache = if (isIncreasing) lower.castIfNecessary(comparisonClass) else lower
-            val upperToCache = if (!isIncreasing) upper.castIfNecessary(comparisonClass) else upper
-            val bothHaveSideEffects = lowerToCache.canHaveSideEffects && upperToCache.canHaveSideEffects
-            if (shouldUpperComeFirst) {
-                val [upperVar, tmpUpperExpression] = if (!isIncreasing || bothHaveSideEffects) {
-                    createTemporaryVariableIfNecessary(upperToCache, "containsUpper")
-                } else {
-                    Pair(null, upperToCache)
-                }
-                val [lowerVar, tmpLowerExpression] = if (isIncreasing) {
-                    createTemporaryVariableIfNecessary(lowerToCache, "containsLower")
-                } else {
-                    Pair(null, lowerToCache)
-                }
-                additionalStatements.addIfNotNull(upperVar)
-                additionalStatements.addIfNotNull(lowerVar)
-                lowerExpression = tmpLowerExpression
-                upperExpression = tmpUpperExpression
-            } else {
-                val [lowerVar, tmpLowerExpression] = if (isIncreasing || bothHaveSideEffects) {
-                    createTemporaryVariableIfNecessary(lowerToCache, "containsLower")
-                } else {
-                    Pair(null, lowerToCache)
-                }
-                val [upperVar, tmpUpperExpression] = if (!isIncreasing) {
-                    createTemporaryVariableIfNecessary(upperToCache, "containsUpper")
-                } else {
-                    Pair(null, upperToCache)
-                }
-                additionalStatements.addIfNotNull(lowerVar)
-                additionalStatements.addIfNotNull(upperVar)
-                lowerExpression = tmpLowerExpression
-                upperExpression = tmpUpperExpression
-            }
-            useLowerClauseOnLeftSide = !upperExpression.canHaveSideEffects
         } else if (lower.canHaveSideEffects && upper.canHaveSideEffects) {
             if (shouldUpperComeFirst) {
                 val [upperVar, tmpUpperExpression] = createTemporaryVariableIfNecessary(upper, "containsUpper")
@@ -419,23 +377,13 @@ private class Transformer(
         )
         val contains = if (positiveStep != null) {
             val firstExpression = (if (isIncreasing) lowerExpression else upperExpression).shallowCopy()
-            val nonOverflowingSignedDiff = isNonOverflowingSignedDiff(
-                progressionType!!,
-                lowerType,
-                upperType,
-                lowerConst,
-                upperConst,
-                isLowerInclusive,
-                isUpperInclusive,
-            )
             val stepClause = buildStepClause(
-                progressionType,
+                progressionType!!,
                 comparisonClass,
                 argExpression.shallowCopy(),
                 firstExpression,
                 positiveStep,
                 isIncreasing,
-                nonOverflowingSignedDiff,
             ) ?: return null
             context.andand(boundsCheck, stepClause, origin)
         } else {
@@ -490,60 +438,11 @@ private class Transformer(
     private fun UnsignedType?.isPromotableToUInt(): Boolean =
         this == UnsignedType.UINT || this == UnsignedType.USHORT || this == UnsignedType.UBYTE
 
-    private class ResolvedStep(val isValid: Boolean, val nonUnitStep: IrExpression?)
-
-    private fun DeclarationIrBuilder.resolvePositiveStep(
-        step: IrExpression,
-        stepClass: IrClass,
-        isLongStep: Boolean,
-        negate: Boolean,
-    ): ResolvedStep {
-        var current = step
-        var shouldNegate = negate
-        while (current is IrCall &&
-            current.symbol.owner.name == OperatorNameConventions.UNARY_MINUS &&
-            current.symbol.owner.hasShape(dispatchReceiver = true)
-        ) {
-            current = current.dispatchReceiver!!
-            shouldNegate = !shouldNegate
+    private fun IrClass.findBinaryOperator(name: Name, paramType: IrType): IrSimpleFunction =
+        functions.single {
+            it.name == name &&
+                    it.hasShape(dispatchReceiver = true, regularParameters = 1, parameterTypes = listOf(null, paramType))
         }
-
-        val constVal = current.constLongValueOrImmutableVar()
-        if (constVal != null) {
-            val minStepValue = if (isLongStep) Long.MIN_VALUE else Int.MIN_VALUE.toLong()
-            if (shouldNegate && constVal == minStepValue) return ResolvedStep(isValid = false, nonUnitStep = null)
-            val positiveConst = if (shouldNegate) -constVal else constVal
-            if (positiveConst <= 0L) return ResolvedStep(isValid = false, nonUnitStep = null)
-            if (positiveConst == 1L) return ResolvedStep(isValid = true, nonUnitStep = null)
-            val constExpr = if (isLongStep) irLong(positiveConst) else irInt(positiveConst.toInt())
-            return ResolvedStep(isValid = true, nonUnitStep = constExpr)
-        }
-
-        val expr = if (shouldNegate) current.shallowCopy().negate() else current.shallowCopy()
-        return ResolvedStep(isValid = true, nonUnitStep = expr.castIfNecessary(stepClass))
-    }
-
-    private fun IrExpression.constLongValueOrImmutableVar(): Long? =
-        constLongValue ?: ((this as? IrGetValue)?.symbol?.owner as? IrVariable)
-            ?.takeIf { !it.isVar }
-            ?.initializer
-            ?.constLongValue
-
-    private fun isNonOverflowingSignedDiff(
-        progressionType: ProgressionType,
-        lowerType: IrType,
-        upperType: IrType,
-        lowerConst: Long?,
-        upperConst: Long?,
-        isLowerInclusive: Boolean,
-        isUpperInclusive: Boolean,
-    ): Boolean {
-        if (progressionType is UnsignedProgressionType) return false
-        if ((lowerType.isByte() || lowerType.isShort()) && (upperType.isByte() || upperType.isShort())) return true
-        if (lowerConst != null && (lowerConst >= 0L || (!isLowerInclusive && lowerConst == -1L))) return true
-        if (upperConst != null && (upperConst < 0L || (!isUpperInclusive && upperConst == 0L))) return true
-        return false
-    }
 
     private fun IrExpression.toSignedStepType(stepClass: IrClass): IrExpression {
         val sourceType = type
@@ -573,53 +472,34 @@ private class Transformer(
         firstExpression: IrExpression,
         positiveStep: IrExpression,
         isIncreasing: Boolean,
-        isNonOverflowingSignedDiff: Boolean,
     ): IrExpression? {
         val builtIns = this@Transformer.context.irBuiltIns
         val symbols = this@Transformer.context.symbols
         val stepClass = progressionType.stepClass
         val isLongStep = stepClass.symbol == builtIns.longClass
+        val isChar = comparisonClass.symbol == builtIns.charClass
 
-        val diff = if (comparisonClass.symbol == builtIns.charClass) {
-            val minusFun = builtIns.charClass.owner.functions.single {
-                it.name == OperatorNameConventions.MINUS &&
-                        it.hasShape(dispatchReceiver = true, regularParameters = 1, parameterTypes = listOf(null, builtIns.charType))
-            }
-            val lhs = if (isIncreasing) argExpression else firstExpression
-            val rhs = if (isIncreasing) firstExpression else argExpression
-            irCallOp(minusFun.symbol, minusFun.returnType, lhs, rhs)
-        } else {
-            val argSigned = argExpression.toSignedStepType(stepClass)
-            val firstSigned = firstExpression.toSignedStepType(stepClass)
-            if (isIncreasing && firstSigned.constLongValue == 0L) {
-                argSigned
-            } else {
-                val minusFun = stepClass.functions.single {
-                    it.name == OperatorNameConventions.MINUS &&
-                            it.hasShape(dispatchReceiver = true, regularParameters = 1, parameterTypes = listOf(null, stepClass.defaultType))
-                }
-                val lhs = if (isIncreasing) argSigned else firstSigned
-                val rhs = if (isIncreasing) firstSigned else argSigned
-                irCallOp(minusFun.symbol, minusFun.returnType, lhs, rhs)
-            }
-        }
+        val argOperand = if (isChar) argExpression else argExpression.toSignedStepType(stepClass)
+        val firstOperand = if (isChar) firstExpression else firstExpression.toSignedStepType(stepClass)
+        val diffClass = if (isChar) builtIns.charClass.owner else stepClass
+        val minusFun = diffClass.findBinaryOperator(OperatorNameConventions.MINUS, diffClass.defaultType)
+        val diff = irCallOp(
+            minusFun.symbol,
+            minusFun.returnType,
+            if (isIncreasing) argOperand else firstOperand,
+            if (isIncreasing) firstOperand else argOperand,
+        )
 
         val zeroStep = if (isLongStep) irLong(0L) else irInt(0)
         val positiveStepConst = positiveStep.constLongValue
         if (positiveStepConst != null && (positiveStepConst and (positiveStepConst - 1L)) == 0L) {
-            val andFun = stepClass.functions.single {
-                it.name == OperatorNameConventions.AND &&
-                        it.hasShape(dispatchReceiver = true, regularParameters = 1, parameterTypes = listOf(null, stepClass.defaultType))
-            }
+            val andFun = stepClass.findBinaryOperator(OperatorNameConventions.AND, stepClass.defaultType)
             val mask = if (isLongStep) irLong(positiveStepConst - 1L) else irInt((positiveStepConst - 1L).toInt())
             return irEquals(irCallOp(andFun.symbol, andFun.returnType, diff, mask), zeroStep)
         }
 
-        if (comparisonClass.symbol == builtIns.charClass || isNonOverflowingSignedDiff) {
-            val remFun = stepClass.functions.single {
-                it.name == OperatorNameConventions.REM &&
-                        it.hasShape(dispatchReceiver = true, regularParameters = 1, parameterTypes = listOf(null, stepClass.defaultType))
-            }
+        if (isChar) {
+            val remFun = stepClass.findBinaryOperator(OperatorNameConventions.REM, stepClass.defaultType)
             return irEquals(irCallOp(remFun.symbol, remFun.returnType, diff, positiveStep), zeroStep)
         }
 

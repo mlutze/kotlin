@@ -31,7 +31,7 @@ fun inRangeUntil(x: Int, a: Int, b: Int) = x in a..<b step 3
 // 0 CharProgression
 // 0 UIntProgression
 // 0 ULongProgression
-// 2 IAND
+// 1 IAND
 // 1 LAND
-// 2 IREM
-// 7 remainderUnsigned
+// 1 IREM
+// 9 remainderUnsigned
