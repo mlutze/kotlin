@@ -7,6 +7,7 @@ package org.jetbrains.kotlin.backend.common.lower.loops
 
 import org.jetbrains.kotlin.backend.common.CommonBackendContext
 import org.jetbrains.kotlin.backend.common.ir.BackendSymbols
+import org.jetbrains.kotlin.backend.common.lower.DeclarationIrBuilder
 import org.jetbrains.kotlin.backend.common.lower.loops.handlers.*
 import org.jetbrains.kotlin.ir.IrBuiltIns
 import org.jetbrains.kotlin.ir.IrElement
@@ -15,6 +16,8 @@ import org.jetbrains.kotlin.ir.declarations.IrVariable
 import org.jetbrains.kotlin.ir.expressions.IrCall
 import org.jetbrains.kotlin.ir.expressions.IrExpression
 import org.jetbrains.kotlin.ir.symbols.IrSymbol
+import org.jetbrains.kotlin.ir.types.isNothing
+import org.jetbrains.kotlin.ir.util.shallowCopy
 import org.jetbrains.kotlin.ir.visitors.IrVisitor
 
 enum class ProgressionDirection {
@@ -79,7 +82,9 @@ class ProgressionHeaderInfo(
     canOverflow: Boolean? = null,
     direction: ProgressionDirection,
     val additionalStatements: List<IrStatement> = listOf(),
-    val originalLastInclusive: IrExpression? = null
+    val originalLastInclusive: IrExpression? = null,
+    val nonEmptyCondition: IrExpression? = null,
+    val guardedInitStatements: List<IrStatement> = listOf(),
 ) : NumericHeaderInfo(
     progressionType, first, last, step, isLastInclusive,
     canCacheLast = true,
@@ -99,9 +104,48 @@ class ProgressionHeaderInfo(
                 canOverflow = canOverflow,
                 direction = direction,
                 additionalStatements = additionalStatements,
-                originalLastInclusive = null
+                originalLastInclusive = null,
+                nonEmptyCondition = nonEmptyCondition,
+                guardedInitStatements = guardedInitStatements
             )
         }
+
+    fun revertToLastInclusive(builder: DeclarationIrBuilder): ProgressionHeaderInfo? {
+        revertToLastInclusive()?.let { return it }
+        if (isLastInclusive || isReversed || direction != ProgressionDirection.INCREASING || nonEmptyCondition != null) {
+            return null
+        }
+        if (first.type.isNothing() || last.type.isNothing()) {
+            return null
+        }
+        return with(builder) {
+            with(progressionType) {
+                val [firstVar, firstExpression] = createLoopTemporaryVariableIfNecessary(first.asElementType(), "first")
+                val [lastExclusiveVar, lastExclusiveExpression] = createLoopTemporaryVariableIfNecessary(last.asElementType(), "lastExclusive")
+                val condition = buildProgressionComparison(
+                    context.irBuiltIns,
+                    progressionType,
+                    firstExpression.shallowCopy(),
+                    lastExclusiveExpression.shallowCopy(),
+                    isInclusive = false
+                )
+                ProgressionHeaderInfo(
+                    progressionType = progressionType,
+                    first = firstExpression.shallowCopy(),
+                    last = lastExclusiveExpression.shallowCopy().decrement(),
+                    step = step,
+                    isLastInclusive = true,
+                    isReversed = false,
+                    canOverflow = null,
+                    direction = direction,
+                    additionalStatements = additionalStatements + listOfNotNull(firstVar, lastExclusiveVar),
+                    originalLastInclusive = null,
+                    nonEmptyCondition = condition,
+                    guardedInitStatements = guardedInitStatements
+                )
+            }
+        }
+    }
 
     val canOverflow: Boolean by lazy {
         if (canOverflow != null) return@lazy canOverflow
@@ -174,12 +218,21 @@ class ProgressionHeaderInfo(
                 step = step.negate(),
                 isReversed = !isReversed,
                 direction = direction.asReversed(),
-                additionalStatements = additionalStatements
+                additionalStatements = additionalStatements,
+                nonEmptyCondition = nonEmptyCondition,
+                guardedInitStatements = guardedInitStatements
             )
         } else {
             // If reversed, we would have a "first-exclusive" loop. In general, this can cause overflow when pre-incrementing
             // the loop variable (see KT-42533). We are currently only supporting this when the bound is constant and known not to overflow.
             revertToLastInclusive()?.asReversed()
+        }
+
+    fun asReversed(builder: DeclarationIrBuilder): HeaderInfo? =
+        if (isLastInclusive) {
+            asReversed()
+        } else {
+            revertToLastInclusive(builder)?.asReversed()
         }
 
 }

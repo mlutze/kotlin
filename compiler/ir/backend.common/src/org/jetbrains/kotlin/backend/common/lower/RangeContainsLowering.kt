@@ -130,6 +130,7 @@ private class Transformer(
             is NumericHeaderInfo -> {
                 when (headerInfo) {
                     is ProgressionHeaderInfo -> {
+                        if (headerInfo.nonEmptyCondition != null) return null
                         additionalStatements.addAll(headerInfo.additionalStatements)
                     }
                     // None of the handlers in RangeHeaderInfoBuilder should return a IndexedGetHeaderInfo (those are only for loops).
@@ -401,7 +402,7 @@ internal open class RangeHeaderInfoBuilder(context: CommonBackendContext, scopeO
     override val callHandlers = listOf(
         FloatingPointRangeToHandler,
         ComparableRangeToHandler(context),
-        ReversedHandler(context, this)
+        ReversedHandler(context, this, allowGuardedRevert = false)
     )
 
     override val expressionHandlers = listOf(DefaultProgressionHandler(context, allowUnsignedBounds = true))

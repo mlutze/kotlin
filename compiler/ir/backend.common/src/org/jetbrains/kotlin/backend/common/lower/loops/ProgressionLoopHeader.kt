@@ -9,6 +9,7 @@ import org.jetbrains.kotlin.backend.common.CommonBackendContext
 import org.jetbrains.kotlin.backend.common.lower.DeclarationIrBuilder
 import org.jetbrains.kotlin.backend.common.lower.irIfThen
 import org.jetbrains.kotlin.ir.IrStatement
+import org.jetbrains.kotlin.ir.builders.irBlock
 import org.jetbrains.kotlin.ir.builders.irGet
 import org.jetbrains.kotlin.ir.builders.irNotEquals
 import org.jetbrains.kotlin.ir.declarations.IrVariable
@@ -36,13 +37,17 @@ class ProgressionLoopHeader(
     //
     // In the case of a reversed range, the `inductionVariable` and `last` variables are swapped, therefore the declaration order must be
     // swapped to preserve the correct evaluation order.
-    override val loopInitStatements = headerInfo.additionalStatements + (
-            if (headerInfo.isReversed)
-                listOfNotNull(lastVariableIfCanCacheLast, inductionVariable)
-            else
-                listOfNotNull(inductionVariable, lastVariableIfCanCacheLast)
-            ) +
-            listOfNotNull(stepVariable)
+    private val boundVariables = if (headerInfo.isReversed) {
+        listOfNotNull(lastVariableIfCanCacheLast, inductionVariable)
+    } else {
+        listOfNotNull(inductionVariable, lastVariableIfCanCacheLast)
+    }
+
+    override val loopInitStatements = if (headerInfo.nonEmptyCondition != null) {
+        headerInfo.additionalStatements + listOfNotNull(stepVariable)
+    } else {
+        headerInfo.additionalStatements + boundVariables + listOfNotNull(stepVariable)
+    }
 
     private var loopVariables: List<IrVariable> = emptyList()
 
@@ -128,8 +133,7 @@ class ProgressionLoopHeader(
                     javaLikeCounterLoopBuilder.moveInductionVariableUpdateToLoopCondition(newLoop)
                 }
 
-                val loopCondition = buildLoopCondition(this@with)
-                LoopReplacement(newLoop, irIfThen(loopCondition, newLoop))
+                wrapWithEntryCondition(newLoop)
             } else if (preferJavaLikeCounterLoop && !headerInfo.isLastInclusive) {
                 // It is critically important for loop code performance on JVM to "look like" a simple counter loop in Java when possible
                 // (`for (int i = first; i < lastExclusive; ++i) { ... }`).
@@ -165,10 +169,23 @@ class ProgressionLoopHeader(
                     condition = buildLoopCondition(this@with)
                     body = newBody
                 }
-                val loopCondition = buildLoopCondition(this@with)
-                LoopReplacement(newLoop, irIfThen(loopCondition, newLoop))
+                wrapWithEntryCondition(newLoop)
             }
         }
+
+    private fun DeclarationIrBuilder.wrapWithEntryCondition(newLoop: IrLoop): LoopReplacement {
+        val nonEmptyCondition = headerInfo.nonEmptyCondition
+        return if (nonEmptyCondition != null) {
+            val guardedBlock = irBlock {
+                headerInfo.guardedInitStatements.forEach { +it }
+                boundVariables.forEach { +it }
+                +newLoop
+            }
+            LoopReplacement(newLoop, irIfThen(nonEmptyCondition, guardedBlock))
+        } else {
+            LoopReplacement(newLoop, irIfThen(buildLoopCondition(this), newLoop))
+        }
+    }
 
 }
 

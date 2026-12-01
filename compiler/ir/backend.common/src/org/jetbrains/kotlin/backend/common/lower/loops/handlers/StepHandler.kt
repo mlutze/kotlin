@@ -45,11 +45,7 @@ internal class StepHandler(
                 ?: return null
 
             if (!nestedInfo.isLastInclusive) {
-                // To compute the new "last" value for a stepped progression (see call to getProgressionLastElement() below) where the
-                // underlying progression is last-exclusive, we must decrement the nested "last" by the step. However, this can cause
-                // underflow if "last" is MIN_VALUE. Therefore, we only perform this optimization if "last" is known statically not to be
-                // MIN_VALUE. Otherwise, it will be partly optimized via DefaultProgressionHandler.
-                nestedInfo = nestedInfo.revertToLastInclusive()
+                nestedInfo = nestedInfo.revertToLastInclusive(this)
                     ?: return null
             }
 
@@ -265,10 +261,23 @@ internal class StepHandler(
             //
             // ...in the nested HeaderInfo, "first" is `B` and "last" is `A` (the progression goes from `B` to `A`). Therefore in this case,
             // the nested "last" variable must come before the nested "first" variable (if both variables are necessary).
-            val additionalStatements = nestedInfo.additionalStatements + if (nestedInfo.isReversed) {
-                listOfNotNull(nestedLastVar, nestedFirstVar, nestedStepVar, stepArgVar, stepCheck, stepNegation)
+            val additionalStatements: List<IrStatement>
+            val guardedInitStatements: List<IrStatement>
+            if (nestedInfo.nonEmptyCondition != null) {
+                additionalStatements = nestedInfo.additionalStatements +
+                        listOfNotNull(nestedStepVar, stepArgVar, stepCheck, stepNegation)
+                guardedInitStatements = nestedInfo.guardedInitStatements + if (nestedInfo.isReversed) {
+                    listOfNotNull(nestedLastVar, nestedFirstVar)
+                } else {
+                    listOfNotNull(nestedFirstVar, nestedLastVar)
+                }
             } else {
-                listOfNotNull(nestedFirstVar, nestedLastVar, nestedStepVar, stepArgVar, stepCheck, stepNegation)
+                additionalStatements = nestedInfo.additionalStatements + if (nestedInfo.isReversed) {
+                    listOfNotNull(nestedLastVar, nestedFirstVar, nestedStepVar, stepArgVar, stepCheck, stepNegation)
+                } else {
+                    listOfNotNull(nestedFirstVar, nestedLastVar, nestedStepVar, stepArgVar, stepCheck, stepNegation)
+                }
+                guardedInitStatements = nestedInfo.guardedInitStatements
             }
 
             return ProgressionHeaderInfo(
@@ -278,7 +287,9 @@ internal class StepHandler(
                 step = finalStepExpression.shallowCopy(),
                 isReversed = nestedInfo.isReversed,
                 additionalStatements = additionalStatements,
-                direction = nestedInfo.direction
+                direction = nestedInfo.direction,
+                nonEmptyCondition = nestedInfo.nonEmptyCondition,
+                guardedInitStatements = guardedInitStatements
             )
         }
 

@@ -121,61 +121,13 @@ abstract class NumericForLoopHeader<T : NumericHeaderInfo>(
             with(headerInfo.progressionType) {
                 val builtIns = context.irBuiltIns
 
-                // Bounds are signed for unsigned progressions but bound comparisons should be done as unsigned, to ensure that the
-                // correct comparison function is used (`UInt/ULongCompare`). Also, `compareTo` must be used for UInt/ULong;
-                // they don't have intrinsic comparison operators.
-                val intCompFun = if (headerInfo.isLastInclusive) {
-                    builtIns.lessOrEqualFunByOperandType.getValue(builtIns.intClass)
-                } else {
-                    builtIns.lessFunByOperandType.getValue(builtIns.intClass)
-                }
-                val unsignedCompareToFun = if (this is UnsignedProgressionType) {
-                    unsignedType.getClass()!!.functions.single {
-                        it.name == OperatorNameConventions.COMPARE_TO &&
-                                it.hasShape(dispatchReceiver = true, regularParameters = 1, parameterTypes = listOf(null, unsignedType))
-                    }
-                } else null
-
-                val elementCompFun =
-                    if (headerInfo.isLastInclusive) {
-                        builtIns.lessOrEqualFunByOperandType[elementClass.symbol]
-                    } else {
-                        builtIns.lessFunByOperandType[elementClass.symbol]
-                    }
-
                 fun conditionForDecreasing(): IrExpression =
                     // last <= inductionVar (use `<` if last is exclusive)
-                    if (this is UnsignedProgressionType) {
-                        irCall(intCompFun).apply {
-                            arguments[0] = irCall(unsignedCompareToFun!!).apply {
-                                arguments[0] = lastExpression.asUnsigned()
-                                arguments[1] = irGet(inductionVariable).asUnsigned()
-                            }
-                            arguments[1] = irInt(0)
-                        }
-                    } else {
-                        irCall(elementCompFun!!).apply {
-                            arguments[0] = lastExpression
-                            arguments[1] = irGet(inductionVariable)
-                        }
-                    }
+                    buildProgressionComparison(builtIns, this, lastExpression, irGet(inductionVariable), headerInfo.isLastInclusive)
 
                 fun conditionForIncreasing(): IrExpression =
                     // inductionVar <= last (use `<` if last is exclusive)
-                    if (this is UnsignedProgressionType) {
-                        irCall(intCompFun).apply {
-                            arguments[0] = irCall(unsignedCompareToFun!!).apply {
-                                arguments[0] = irGet(inductionVariable).asUnsigned()
-                                arguments[1] = lastExpression.asUnsigned()
-                            }
-                            arguments[1] = irInt(0)
-                        }
-                    } else {
-                        irCall(elementCompFun!!).apply {
-                            arguments[0] = irGet(inductionVariable)
-                            arguments[1] = lastExpression
-                        }
-                    }
+                    buildProgressionComparison(builtIns, this, irGet(inductionVariable), lastExpression, headerInfo.isLastInclusive)
 
                 // The default condition depends on the direction.
                 return when (headerInfo.direction) {

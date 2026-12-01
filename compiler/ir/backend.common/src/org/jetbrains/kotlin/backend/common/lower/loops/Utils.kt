@@ -7,7 +7,10 @@ package org.jetbrains.kotlin.backend.common.lower.loops
 
 import org.jetbrains.kotlin.backend.common.lower.DeclarationIrBuilder
 import org.jetbrains.kotlin.builtins.PrimitiveType
+import org.jetbrains.kotlin.ir.IrBuiltIns
+import org.jetbrains.kotlin.ir.builders.irCall
 import org.jetbrains.kotlin.ir.builders.irGet
+import org.jetbrains.kotlin.ir.builders.irInt
 import org.jetbrains.kotlin.ir.declarations.IrClass
 import org.jetbrains.kotlin.ir.declarations.IrReturnTarget
 import org.jetbrains.kotlin.ir.declarations.IrVariable
@@ -86,6 +89,43 @@ internal fun IrExpression.convertToInclusiveUpperBound(progressionType: Progress
             IrConstImpl.int(startOffset, endOffset, progressionType.unsignedType, lastInclusive.toInt())
         is ULongProgressionType ->
             IrConstImpl.long(startOffset, endOffset, progressionType.unsignedType, lastInclusive)
+    }
+}
+
+internal fun DeclarationIrBuilder.buildProgressionComparison(
+    builtIns: IrBuiltIns,
+    progressionType: ProgressionType,
+    lhs: IrExpression,
+    rhs: IrExpression,
+    isInclusive: Boolean,
+): IrExpression = with(progressionType) {
+    if (this is UnsignedProgressionType) {
+        val intCompFun = if (isInclusive) {
+            builtIns.lessOrEqualFunByOperandType.getValue(builtIns.intClass)
+        } else {
+            builtIns.lessFunByOperandType.getValue(builtIns.intClass)
+        }
+        val unsignedCompareToFun = unsignedType.getClass()!!.functions.single {
+            it.name == OperatorNameConventions.COMPARE_TO &&
+                    it.hasShape(dispatchReceiver = true, regularParameters = 1, parameterTypes = listOf(null, unsignedType))
+        }
+        irCall(intCompFun).apply {
+            arguments[0] = irCall(unsignedCompareToFun).apply {
+                arguments[0] = lhs.asUnsigned()
+                arguments[1] = rhs.asUnsigned()
+            }
+            arguments[1] = irInt(0)
+        }
+    } else {
+        val elementCompFun = if (isInclusive) {
+            builtIns.lessOrEqualFunByOperandType.getValue(elementClass.symbol)
+        } else {
+            builtIns.lessFunByOperandType.getValue(elementClass.symbol)
+        }
+        irCall(elementCompFun).apply {
+            arguments[0] = lhs
+            arguments[1] = rhs
+        }
     }
 }
 

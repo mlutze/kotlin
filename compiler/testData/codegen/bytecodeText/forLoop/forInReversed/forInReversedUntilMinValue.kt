@@ -7,8 +7,6 @@
 // Run Kotlin compiler benchmarks (https://github.com/Kotlin/kotlin-benchmarks)
 // with compiler built from your changes if you are not sure.
 
-// When last-exclusive is MIN_VALUE, we cannot decrement it without overflow, so we do not optimize.
-
 fun fInt(a: Int): Int {
     var sum = 0
     for (i in (a until Int.MIN_VALUE).reversed()) sum += i
@@ -45,14 +43,16 @@ fun fULong(a: ULong): ULong {
 }
 
 // 0 iterator
-// 10 reversed
-// 10 getFirst
-// 10 getLast
-// 10 getStep
+// 0 until
+// 0 rangeUntil
+// 0 reversed
+// 0 getFirst
+// 0 getLast
+// 0 getStep
 
-// 50 IF
-// 83 ILOAD
-// 35 ISTORE
-// 12 IADD
+// 20 IF
+// 43 ILOAD
+// 25 ISTORE
+// 8 IADD
 // 0 ISUB
-// 0 IINC
+// 4 IINC

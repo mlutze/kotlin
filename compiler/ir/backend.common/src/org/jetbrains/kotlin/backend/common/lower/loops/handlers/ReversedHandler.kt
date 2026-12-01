@@ -6,9 +6,11 @@
 package org.jetbrains.kotlin.backend.common.lower.loops.handlers
 
 import org.jetbrains.kotlin.backend.common.CommonBackendContext
+import org.jetbrains.kotlin.backend.common.lower.createIrBuilder
 import org.jetbrains.kotlin.backend.common.lower.loops.HeaderInfo
 import org.jetbrains.kotlin.backend.common.lower.loops.HeaderInfoBuilder
 import org.jetbrains.kotlin.backend.common.lower.loops.HeaderInfoHandler
+import org.jetbrains.kotlin.backend.common.lower.loops.ProgressionHeaderInfo
 import org.jetbrains.kotlin.ir.expressions.IrCall
 import org.jetbrains.kotlin.ir.symbols.IrSymbol
 import org.jetbrains.kotlin.ir.types.defaultType
@@ -17,8 +19,11 @@ import org.jetbrains.kotlin.ir.util.kotlinFqName
 import org.jetbrains.kotlin.name.FqName
 
 /** Builds a [HeaderInfo] for calls to reverse an iterable. */
-internal class ReversedHandler(context: CommonBackendContext, private val visitor: HeaderInfoBuilder) :
-    HeaderInfoHandler<IrCall, Nothing?> {
+internal class ReversedHandler(
+    private val context: CommonBackendContext,
+    private val visitor: HeaderInfoBuilder,
+    private val allowGuardedRevert: Boolean = true,
+) : HeaderInfoHandler<IrCall, Nothing?> {
     private val progressionClassesTypes = context.symbols.progressionClasses.map { it.defaultType }.toSet()
 
     override fun matchIterable(expression: IrCall): Boolean {
@@ -30,6 +35,12 @@ internal class ReversedHandler(context: CommonBackendContext, private val visito
     }
 
     // Reverse the HeaderInfo from the underlying progression or array (if any).
-    override fun build(expression: IrCall, data: Nothing?, scopeOwner: IrSymbol): HeaderInfo? =
-        expression.arguments[0]!!.accept(visitor, null)?.asReversed()
+    override fun build(expression: IrCall, data: Nothing?, scopeOwner: IrSymbol): HeaderInfo? {
+        val nestedInfo = expression.arguments[0]!!.accept(visitor, null) ?: return null
+        if (allowGuardedRevert && nestedInfo is ProgressionHeaderInfo) {
+            val builder = context.createIrBuilder(scopeOwner, expression.startOffset, expression.endOffset)
+            return nestedInfo.asReversed(builder)
+        }
+        return nestedInfo.asReversed()
+    }
 }
