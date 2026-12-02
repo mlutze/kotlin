@@ -133,15 +133,19 @@ internal class RemapObjectFieldAccesses(val context: JvmBackendContext) : FileLo
     override fun visitGetField(expression: IrGetField): IrExpression =
         expression.symbol.owner.remap()?.let {
             with(expression) {
+                val newReceiver = receiver?.transform(this@RemapObjectFieldAccesses, null)
                 IrGetFieldImpl(startOffset, endOffset, it.symbol, type, /* receiver = */ null, origin, superQualifierSymbol)
+                    .addEvaluationOfArgIfSideEffects(newReceiver, context.irBuiltIns)
             }
         } ?: super.visitGetField(expression)
 
     override fun visitSetField(expression: IrSetField): IrExpression =
         expression.symbol.owner.remap()?.let {
             with(expression) {
+                val newReceiver = receiver?.transform(this@RemapObjectFieldAccesses, null)
                 val newValue = value.transform(this@RemapObjectFieldAccesses, null)
                 IrSetFieldImpl(startOffset, endOffset, it.symbol, /* receiver = */ null, newValue, type, origin, superQualifierSymbol)
+                    .addEvaluationOfArgIfSideEffects(newReceiver, context.irBuiltIns)
             }
         } ?: super.visitSetField(expression)
 }

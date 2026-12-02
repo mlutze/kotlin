@@ -61,12 +61,11 @@ private fun IrMemberAccessExpression<*>.makeStatic(irBuiltIns: IrBuiltIns, repla
     if (replaceCallee != null) {
         (this as IrCall).symbol = replaceCallee.symbol
     }
-    if (receiver == null) return this
     return this.addEvaluationOfArgIfSideEffects(receiver, irBuiltIns)
 }
 
-private fun IrExpression.addEvaluationOfArgIfSideEffects(arg: IrExpression, builtIns: IrBuiltIns): IrExpression {
-    if (arg.isTrivial()) return this
+internal fun IrExpression.addEvaluationOfArgIfSideEffects(arg: IrExpression?, builtIns: IrBuiltIns): IrExpression {
+    if (arg == null || arg.isTrivial()) return this
     return IrBlockImpl(startOffset, endOffset, type).apply {
         statements += arg.coerceToUnit(builtIns)
         statements += this@addEvaluationOfArgIfSideEffects

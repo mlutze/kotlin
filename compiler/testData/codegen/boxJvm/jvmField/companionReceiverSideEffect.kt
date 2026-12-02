@@ -88,12 +88,19 @@ fun box(): String {
     if (OtherObj.w != "ow1") return "fail ow: ${OtherObj.w}"
 
     val expected = listOf(
+        "A:get",
         "A:set", "rhs:y",
         "A:lateSet", "rhs:z",
+        "A:lateGet",
         "A:inc",
+        "A:priv",
+        "O:get",
         "O:set", "rhs:w",
-        "rhs:oy",
-        "rhs:ow",
+        "O:nested", "A:v",
+        "Other:get",
+        "Other:set", "rhs:oy",
+        "OtherObj:get",
+        "OtherObj:set", "rhs:ow",
     )
     if (log != expected) return "fail log: $log"
     return "OK"
