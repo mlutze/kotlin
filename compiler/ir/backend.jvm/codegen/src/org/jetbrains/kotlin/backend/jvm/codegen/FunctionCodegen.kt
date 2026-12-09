@@ -50,9 +50,10 @@ class FunctionCodegen(private val irFunction: IrFunction, private val classCodeg
 
     fun generate(
         reifiedTypeParameters: ReifiedTypeParametersUsages = classCodegen.reifiedTypeParametersUsages,
+        isInlineLambda: Boolean = false,
     ): SMAPAndMethodNode =
         try {
-            doGenerate(reifiedTypeParameters)
+            doGenerate(reifiedTypeParameters, isInlineLambda)
         } catch (e: Throwable) {
             rethrowIntellijPlatformExceptionIfNeeded(e)
             throw RuntimeException(
@@ -62,7 +63,7 @@ class FunctionCodegen(private val irFunction: IrFunction, private val classCodeg
             )
         }
 
-    private fun doGenerate(reifiedTypeParameters: ReifiedTypeParametersUsages): SMAPAndMethodNode {
+    private fun doGenerate(reifiedTypeParameters: ReifiedTypeParametersUsages, isInlineLambda: Boolean): SMAPAndMethodNode {
         val signature = classCodegen.methodSignatureMapper.mapSignatureWithGeneric(irFunction)
         val flags = irFunction.calculateMethodFlags()
         val isSynthetic = flags.and(Opcodes.ACC_SYNTHETIC) != 0
@@ -132,7 +133,9 @@ class FunctionCodegen(private val irFunction: IrFunction, private val classCodeg
             context.state.globalInlineContext.enterDeclaration(irFunction.suspendFunctionOriginal())
             try {
                 val adapter = InstructionAdapter(methodVisitor)
-                ExpressionCodegen(irFunction, signature, frameMap, adapter, classCodegen, sourceMapper, reifiedTypeParameters).generate()
+                ExpressionCodegen(
+                    irFunction, signature, frameMap, adapter, classCodegen, sourceMapper, reifiedTypeParameters, isInlineLambda
+                ).generate()
                 postReifyEvaluatorGeneratedMethod(methodNode)
             } finally {
                 context.state.globalInlineContext.exitDeclaration()

@@ -29,7 +29,7 @@ object ArraySet : IntrinsicMethod() {
         val elementType = AsmUtil.correctElementType(receiver.type)
         val elementIrType = receiver.irType.getArrayElementType(codegen.context.irBuiltIns)
         indexExpression!!.accept(codegen, data).materializeAt(Type.INT_TYPE, codegen.context.irBuiltIns.intType)
-        valueExpression!!.accept(codegen, data).materializeAt(elementType, elementIrType)
+        valueExpression!!.accept(codegen, data).materializeAt(elementType, elementIrType, allowClassUpcastElision = true)
         codegen.mv.astore(elementType)
         return codegen.unitValue
     }

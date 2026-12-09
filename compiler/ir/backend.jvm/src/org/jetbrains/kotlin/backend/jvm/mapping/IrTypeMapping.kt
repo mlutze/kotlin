@@ -63,7 +63,20 @@ fun IrTypeMapper.implementsJvmInterface(
     if (actualType == AsmTypes.OBJECT_TYPE || target == AsmTypes.OBJECT_TYPE) return false
     val sourceClass = resolveVerifiedJvmClass(actualType, erasedSourceType) ?: return false
     if (actualType == target) return sourceClass.isJvmInterface
-    return hasMatchingJvmSuperInterface(sourceClass, target)
+    return hasMatchingJvmSupertype(sourceClass, target, interfacesOnly = true)
+}
+
+// TODO Matt: explain that this checks erased JVM object-type assignability (returning false conservatively when unverified) and requires InventNamesForLocalClasses to have run for local classes
+fun IrTypeMapper.isJvmClassSubtype(
+    actualType: Type,
+    erasedSourceType: IrType,
+    target: Type,
+): Boolean {
+    if (actualType.sort != Type.OBJECT || target.sort != Type.OBJECT) return false
+    if (target == AsmTypes.OBJECT_TYPE || actualType == target) return true
+    if (actualType == AsmTypes.OBJECT_TYPE) return false
+    val sourceClass = resolveVerifiedJvmClass(actualType, erasedSourceType) ?: return false
+    return hasMatchingJvmSupertype(sourceClass, target, interfacesOnly = false)
 }
 
 private fun IrTypeMapper.resolveVerifiedJvmClass(actualType: Type, erasedSourceType: IrType): IrClass? {
@@ -76,17 +89,18 @@ private fun IrTypeMapper.resolveVerifiedJvmClass(actualType: Type, erasedSourceT
 }
 
 // TODO Matt: explain why we walk raw IrClass.superTypes instead of IrType.isSubtypeOf (needs erased JVM assignability rather than Kotlin subtyping — ignoring nullability/generics/collection mutability and matching mapped ASM types directly; avoids hot-path TypeCheckerState/substitution overhead; avoids strict IrTypeSubstitutor crashes on lowered anonymous objects, KT-43801; and unlike isSubtypeOfClass/isSubclassOf skips KFunctionN without diamond/mapNotNull overhead)
-private fun IrTypeMapper.hasMatchingJvmSuperInterface(
+private fun IrTypeMapper.hasMatchingJvmSupertype(
     current: IrClass,
     target: Type,
+    interfacesOnly: Boolean,
     visited: MutableSet<IrClass> = mutableSetOf(current),
 ): Boolean {
     for (superType in current.superTypes) {
         val superClass = superType.getClass() ?: continue
         if (!visited.add(superClass)) continue
         if (superClass.symbol.isKFunction() || superClass.symbol.isKSuspendFunction()) continue
-        if (superClass.isJvmInterface && mapClassNonMaterialized(superClass) == target) return true
-        if (hasMatchingJvmSuperInterface(superClass, target, visited)) return true
+        if ((!interfacesOnly || superClass.isJvmInterface) && mapClassNonMaterialized(superClass) == target) return true
+        if (hasMatchingJvmSupertype(superClass, target, interfacesOnly, visited)) return true
     }
     return false
 }

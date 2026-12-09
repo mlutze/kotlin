@@ -32,7 +32,7 @@ fun storeInArray(arr: Array<CBase>, s: CSub1) {
     arr[0] = s
 }
 
-// 9 CHECKCAST
-// 4 CHECKCAST CBase
-// 1 CHECKCAST java/lang/Number
-// 2 CHECKCAST \[Ljava/lang/Enum;
+// 2 CHECKCAST
+// 0 CHECKCAST CBase
+// 0 CHECKCAST java/lang/Number
+// 0 CHECKCAST \[Ljava/lang/Enum;

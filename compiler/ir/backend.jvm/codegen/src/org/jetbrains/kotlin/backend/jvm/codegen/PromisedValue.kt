@@ -11,6 +11,7 @@ import org.jetbrains.kotlin.backend.jvm.ir.isInlineClass
 import org.jetbrains.kotlin.ir.util.eraseIfTypeParameter
 import org.jetbrains.kotlin.backend.jvm.mapping.IrTypeMapper
 import org.jetbrains.kotlin.backend.jvm.mapping.implementsJvmInterface
+import org.jetbrains.kotlin.backend.jvm.mapping.isJvmClassSubtype
 import org.jetbrains.kotlin.codegen.AsmUtil
 import org.jetbrains.kotlin.codegen.StackValue
 import org.jetbrains.kotlin.ir.declarations.IrClass
@@ -18,6 +19,7 @@ import org.jetbrains.kotlin.ir.declarations.IrTypeParameter
 import org.jetbrains.kotlin.ir.expressions.IrExpression
 import org.jetbrains.kotlin.ir.symbols.IrTypeParameterSymbol
 import org.jetbrains.kotlin.ir.types.*
+import org.jetbrains.kotlin.ir.util.getArrayElementType
 import org.jetbrains.kotlin.ir.util.isNullable
 import org.jetbrains.kotlin.ir.util.isSubtypeOf
 import org.jetbrains.kotlin.ir.util.isTypeParameter
@@ -32,7 +34,13 @@ import org.jetbrains.org.objectweb.asm.commons.InstructionAdapter
 abstract class PromisedValue(val codegen: ExpressionCodegen, val type: Type, val irType: IrType) {
     // If this value is immaterial, construct an object on the top of the stack. This
     // must always be done before generating other values or emitting raw bytecode.
-    open fun materializeAt(target: Type, irTarget: IrType, castForReified: Boolean) {
+    // TODO Matt: explain why allowClassUpcastElision defaults to false (BinaryClassWriter.getCommonSuperClass returns Object, so class/array upcasts must be preserved at merges, locals, inline params, and inline returns)
+    open fun materializeAt(
+        target: Type,
+        irTarget: IrType,
+        castForReified: Boolean = false,
+        allowClassUpcastElision: Boolean = false,
+    ) {
         val erasedSourceType = irType.eraseIfTypeParameter()
         val erasedTargetType = irTarget.eraseIfTypeParameter()
 
@@ -63,7 +71,7 @@ abstract class PromisedValue(val codegen: ExpressionCodegen, val type: Type, val
             return
         }
 
-        coerceFromStack(type, target, erasedSourceType, castForReified)
+        coerceFromStack(type, target, erasedSourceType, castForReified, allowClassUpcastElision)
     }
 
     protected fun coerceFromStack(
@@ -71,20 +79,56 @@ abstract class PromisedValue(val codegen: ExpressionCodegen, val type: Type, val
         target: Type,
         erasedSourceType: IrType,
         castForReified: Boolean,
+        allowClassUpcastElision: Boolean,
     ) {
         val forceReifiedCast = castForReified && irType.anyTypeArgument { it.isReified }
         if (fromType == target && !forceReifiedCast) return
 
         if (!forceReifiedCast) {
             val boxedOrSame = AsmUtil.boxType(fromType)
-            // TODO Matt: explain why interface upcasts are safe everywhere including merges (JVMS 4.10.1.2 allows java/lang/Object for any interface even when BinaryClassWriter.getCommonSuperClass returns Object)
-            if (typeMapper.implementsJvmInterface(boxedOrSame, erasedSourceType, target)) {
+            if (isSafeJvmUpcast(boxedOrSame, erasedSourceType, target, allowClassUpcastElision)) {
                 StackValue.coerce(fromType, boxedOrSame, mv, false)
                 return
             }
         }
 
         StackValue.coerce(fromType, target, mv, fromType == target)
+    }
+
+    private fun isSafeJvmUpcast(
+        actualType: Type,
+        erasedSourceType: IrType,
+        target: Type,
+        allowClassUpcastElision: Boolean,
+    ): Boolean = when {
+        actualType.sort == Type.OBJECT && target.sort == Type.OBJECT ->
+            if (allowClassUpcastElision) {
+                typeMapper.isJvmClassSubtype(actualType, erasedSourceType, target)
+            } else {
+                // TODO Matt: explain why interface upcasts are safe even when allowClassUpcastElision is false (JVMS 4.10.1.2 allows java/lang/Object for any interface)
+                typeMapper.implementsJvmInterface(actualType, erasedSourceType, target)
+            }
+        // TODO Matt: explain why multi-dimensional arrays are excluded (DEX ANEWARRAY quirk, see RedundantCheckCastElimination)
+        allowClassUpcastElision &&
+            actualType.sort == Type.ARRAY &&
+            target.sort == Type.ARRAY &&
+            actualType.dimensions == 1 &&
+            target.dimensions == 1 ->
+            isJvmOneDimArraySubtype(actualType, erasedSourceType, target)
+        else -> false
+    }
+
+    private fun isJvmOneDimArraySubtype(
+        actualType: Type,
+        erasedSourceType: IrType,
+        target: Type,
+    ): Boolean {
+        val sourceElementType = actualType.elementType
+        val targetElementType = target.elementType
+        if (sourceElementType.sort != Type.OBJECT || targetElementType.sort != Type.OBJECT) return false
+        if (!erasedSourceType.isArray()) return false
+        val sourceElementIrType = erasedSourceType.getArrayElementType(codegen.context.irBuiltIns).eraseIfTypeParameter()
+        return typeMapper.isJvmClassSubtype(sourceElementType, sourceElementIrType, targetElementType)
     }
 
     abstract fun discard()
@@ -120,7 +164,12 @@ abstract class BooleanValue(codegen: ExpressionCodegen) :
     abstract fun jumpIfFalse(target: Label)
     abstract fun jumpIfTrue(target: Label)
 
-    override fun materializeAt(target: Type, irTarget: IrType, castForReified: Boolean) {
+    override fun materializeAt(
+        target: Type,
+        irTarget: IrType,
+        castForReified: Boolean,
+        allowClassUpcastElision: Boolean,
+    ) {
         val const0 = Label()
         val end = Label()
         jumpIfFalse(const0)
@@ -131,7 +180,7 @@ abstract class BooleanValue(codegen: ExpressionCodegen) :
         mv.mark(end)
         if (Type.BOOLEAN_TYPE != target) {
             // TODO Matt: explain why BooleanValue calls coerceFromStack instead of super.materializeAt (avoids inline-class unboxing path when target is already BOOLEAN_TYPE)
-            coerceFromStack(Type.BOOLEAN_TYPE, target, irType, castForReified = false)
+            coerceFromStack(Type.BOOLEAN_TYPE, target, irType, castForReified = false, allowClassUpcastElision)
         }
     }
 
@@ -145,10 +194,15 @@ abstract class BooleanValue(codegen: ExpressionCodegen) :
 class BooleanConstant(codegen: ExpressionCodegen, val value: Boolean) : BooleanValue(codegen) {
     override fun jumpIfFalse(target: Label) = if (value) Unit else mv.goTo(target)
     override fun jumpIfTrue(target: Label) = if (value) mv.goTo(target) else Unit
-    override fun materializeAt(target: Type, irTarget: IrType, castForReified: Boolean) {
+    override fun materializeAt(
+        target: Type,
+        irTarget: IrType,
+        castForReified: Boolean,
+        allowClassUpcastElision: Boolean,
+    ) {
         mv.iconst(if (value) 1 else 0)
         if (Type.BOOLEAN_TYPE != target) {
-            coerceFromStack(Type.BOOLEAN_TYPE, target, irType, castForReified = false)
+            coerceFromStack(Type.BOOLEAN_TYPE, target, irType, castForReified = false, allowClassUpcastElision)
         }
     }
 
@@ -172,7 +226,7 @@ fun PromisedValue.coerceToBoolean(): BooleanValue =
     }
 
 fun PromisedValue.materializeAt(target: Type, irTarget: IrType) {
-    materializeAt(target, irTarget, false)
+    materializeAt(target, irTarget, false, false)
 }
 
 fun PromisedValue.materializedAt(target: Type, irTarget: IrType, castForReified: Boolean = false): MaterialValue {
@@ -193,8 +247,8 @@ fun PromisedValue.materialize() {
     materializeAt(type, irType)
 }
 
-fun PromisedValue.materializeAt(irTarget: IrType) {
-    materializeAt(typeMapper.mapType(irTarget), irTarget)
+fun PromisedValue.materializeAt(irTarget: IrType, allowClassUpcastElision: Boolean = false) {
+    materializeAt(typeMapper.mapType(irTarget), irTarget, false, allowClassUpcastElision)
 }
 
 fun PromisedValue.materializeAtBoxed(irTarget: IrType) {
@@ -207,7 +261,12 @@ val ExpressionCodegen.unitValue: PromisedValue
 
 val ExpressionCodegen.nullConstant: PromisedValue
     get() = object : PromisedValue(this, AsmTypes.OBJECT_TYPE, context.irBuiltIns.nothingNType) {
-        override fun materializeAt(target: Type, irTarget: IrType, castForReified: Boolean) {
+        override fun materializeAt(
+            target: Type,
+            irTarget: IrType,
+            castForReified: Boolean,
+            allowClassUpcastElision: Boolean,
+        ) {
             mv.aconst(null)
         }
 

@@ -57,7 +57,7 @@ abstract class IntrinsicFunction(
     }
 
     private fun genArg(expression: IrExpression, codegen: ExpressionCodegen, index: Int, data: BlockInfo) {
-        codegen.gen(expression, argsTypes[index], expression.type, data)
+        codegen.gen(expression, argsTypes[index], expression.type, data, allowClassUpcastElision = true)
     }
 
     companion object {

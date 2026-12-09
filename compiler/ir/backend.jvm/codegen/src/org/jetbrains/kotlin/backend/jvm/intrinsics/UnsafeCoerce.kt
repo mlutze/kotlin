@@ -32,9 +32,15 @@ object UnsafeCoerce : IntrinsicMethod() {
         val arg = expression.arguments[0]!!
         val result = arg.accept(codegen, data)
         return object : PromisedValue(codegen, toType, to) {
-            override fun materializeAt(target: Type, irTarget: IrType, castForReified: Boolean) {
+            override fun materializeAt(
+                target: Type,
+                irTarget: IrType,
+                castForReified: Boolean,
+                allowClassUpcastElision: Boolean,
+            ) {
+                // TODO Matt: explain why result.materializeAt keeps allowClassUpcastElision = false (prevents hiding a narrower stack type behind toType)
                 result.materializeAt(fromType, from)
-                super.materializeAt(target, irTarget, castForReified)
+                super.materializeAt(target, irTarget, castForReified, allowClassUpcastElision)
             }
 
             override fun discard() {

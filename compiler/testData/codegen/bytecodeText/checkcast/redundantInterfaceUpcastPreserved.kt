@@ -12,4 +12,4 @@ fun takeBase(b: CBase): Int = b.hashCode()
 fun passSubToClass(s: CSub1): Int = takeBase(s)
 
 // 1 CHECKCAST kotlin/jvm/functions/Function1
-// 1 CHECKCAST CBase
+// 0 CHECKCAST CBase

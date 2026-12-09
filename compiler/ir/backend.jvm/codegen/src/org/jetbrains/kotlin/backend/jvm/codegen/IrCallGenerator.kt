@@ -45,7 +45,7 @@ interface IrCallGenerator {
         codegen: ExpressionCodegen,
         blockInfo: BlockInfo
     ) {
-        with(codegen) { gen(argumentExpression, parameterType, irValueParameter.realType, blockInfo) }
+        with(codegen) { gen(argumentExpression, parameterType, irValueParameter.realType, blockInfo, allowClassUpcastElision = true) }
     }
 
     object DefaultCallGenerator : IrCallGenerator

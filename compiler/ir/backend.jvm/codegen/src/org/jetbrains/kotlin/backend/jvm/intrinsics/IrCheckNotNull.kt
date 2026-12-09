@@ -21,8 +21,13 @@ object IrCheckNotNull : IntrinsicMethod() {
         val arg0 = expression.arguments[0]!!.accept(codegen, data)
         if (AsmUtil.isPrimitive(arg0.type)) return arg0
         return object : PromisedValue(codegen, arg0.type, arg0.irType) {
-            override fun materializeAt(target: Type, irTarget: IrType, castForReified: Boolean) =
-                arg0.materialized().also { codegen.checkTopValueForNull() }.materializeAt(target, irTarget, castForReified)
+            override fun materializeAt(
+                target: Type,
+                irTarget: IrType,
+                castForReified: Boolean,
+                allowClassUpcastElision: Boolean,
+            ) =
+                arg0.materialized().also { codegen.checkTopValueForNull() }.materializeAt(target, irTarget, castForReified, allowClassUpcastElision)
 
             override fun discard() =
                 arg0.materialized().also { codegen.checkTopValueForNull() }.discard()

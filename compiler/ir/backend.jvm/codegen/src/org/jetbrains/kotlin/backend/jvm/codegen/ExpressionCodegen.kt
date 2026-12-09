@@ -138,6 +138,7 @@ class ExpressionCodegen(
     val classCodegen: ClassCodegen,
     val smap: SourceMapper,
     val reifiedTypeParametersUsages: ReifiedTypeParametersUsages,
+    val isInlineLambda: Boolean = false,
 ) : IrVisitor<PromisedValue, BlockInfo>() {
     override fun toString(): String = signature.toString()
 
@@ -210,8 +211,14 @@ class ExpressionCodegen(
         lineNumberMapper.markLineNumberAfterInlineIfNeeded(registerLineNumberAfterwards)
     }
 
-    fun gen(expression: IrExpression, type: Type, irType: IrType, data: BlockInfo) {
-        expression.accept(this, data).materializeAt(type, irType)
+    fun gen(
+        expression: IrExpression,
+        type: Type,
+        irType: IrType,
+        data: BlockInfo,
+        allowClassUpcastElision: Boolean = false,
+    ) {
+        expression.accept(this, data).materializeAt(type, irType, allowClassUpcastElision = allowClassUpcastElision)
     }
 
     fun generate() {
@@ -242,7 +249,7 @@ class ExpressionCodegen(
                 setExtraLineNumberForVoidReturningFunction(irFunction)
                 if (body !is IrStatementContainer || body.statements.lastOrNull() !is IrReturn) {
                     val [returnType, returnIrType] = irFunction.returnAsmAndIrTypes()
-                    result.materializeAt(returnType, returnIrType)
+                    result.materializeAt(returnType, returnIrType, allowClassUpcastElision = !isReturnInlinable(irFunction))
                     mv.areturn(returnType)
                 }
             }
@@ -714,7 +721,7 @@ class ExpressionCodegen(
     private fun generateConstructorArguments(expression: IrFunctionAccessExpression, signature: JvmMethodSignature, data: BlockInfo) {
         for (parameter in expression.symbol.owner.parameters) {
             val arg = expression.arguments[parameter] ?: error("Null argument in ExpressionCodegen for parameter ${parameter.render()}")
-            gen(arg, signature.parameters[parameter.indexInParameters], parameter.type, data)
+            gen(arg, signature.parameters[parameter.indexInParameters], parameter.type, data, allowClassUpcastElision = true)
         }
     }
 
@@ -831,7 +838,7 @@ class ExpressionCodegen(
             if (callee.origin == IrDeclarationOrigin.FIELD_FOR_ENUM_ENTRY) {
                 value.materialize()
             } else {
-                value.materializeAt(fieldType, callee.type)
+                value.materializeAt(fieldType, callee.type, allowClassUpcastElision = true)
             }
 
             expression.markLineNumber(startOffset = true)
@@ -992,6 +999,10 @@ class ExpressionCodegen(
         return asmType to irType
     }
 
+    // TODO Matt: explain why inline functions, inline lambdas, and local/default lambdas inside inline functions must preserve class upcasts on return (MethodInliner rewrites ARETURN to GOTO and single-return inline functions can leak a subtype into caller merges)
+    private fun isReturnInlinable(target: IrFunction): Boolean =
+        target.isInline || isInlineLambda || enclosingFunctionForLocalObjects.isInline
+
     override fun visitReturn(expression: IrReturn, data: BlockInfo): PromisedValue {
         val returnTarget = expression.returnTargetSymbol.owner
         val owner = returnTarget as? IrFunction ?: error("Unsupported IrReturnTarget: $returnTarget")
@@ -1000,7 +1011,7 @@ class ExpressionCodegen(
 
         val [returnType, returnIrType] = owner.returnAsmAndIrTypes()
         val afterReturnLabel = linkedLabel()
-        expression.value.accept(this, data).materializeAt(returnType, returnIrType)
+        expression.value.accept(this, data).materializeAt(returnType, returnIrType, allowClassUpcastElision = !isReturnInlinable(owner))
         generateFinallyBlocksIfNeeded(returnType, afterReturnLabel, data, null)
         expression.markLineNumber(startOffset = true)
         if (isNonLocalReturn) {
@@ -1080,7 +1091,7 @@ class ExpressionCodegen(
             IrTypeOperator.CAST, IrTypeOperator.SAFE_CAST -> {
                 val result = expression.argument.accept(this, data)
                 val boxedLeftType = typeMapper.boxType(result.irType)
-                result.materializeAt(boxedLeftType, expression.argument.type)
+                result.materializeAt(boxedLeftType, expression.argument.type, allowClassUpcastElision = true)
                 val boxedRightType = typeMapper.boxType(typeOperand)
 
                 if (typeOperand.isReifiedTypeParameter) {
@@ -1369,11 +1380,16 @@ class ExpressionCodegen(
         mv.mark(tryCatchBlockEnd)
         // TODO: generate a common `finally` for try & catch blocks here? Right now this breaks the inliner.
         return object : PromisedValue(this, tryAsmType, aTry.type) {
-            override fun materializeAt(target: Type, irTarget: IrType, castForReified: Boolean) {
+            override fun materializeAt(
+                target: Type,
+                irTarget: IrType,
+                castForReified: Boolean,
+                allowClassUpcastElision: Boolean,
+            ) {
                 if (savedValue != null) {
                     mv.load(savedValue, tryAsmType)
                     frameMap.leaveTemp(tryAsmType)
-                    super.materializeAt(target, irTarget, castForReified)
+                    super.materializeAt(target, irTarget, castForReified, allowClassUpcastElision)
                 } else {
                     unitValue.materializeAt(target, irTarget)
                 }
@@ -1454,7 +1470,7 @@ class ExpressionCodegen(
         if (exception.irType.isSubtypeOfClass(context.irBuiltIns.throwableClass))
             exception.materialize()
         else
-            exception.materializeAt(context.irBuiltIns.throwableType)
+            exception.materializeAt(context.irBuiltIns.throwableType, allowClassUpcastElision = true)
         mv.athrow()
         return unitValue
     }
