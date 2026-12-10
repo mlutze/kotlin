@@ -22,7 +22,8 @@ abstract class FastAnalyzer<V : Value, F : Frame<V>>(
     private val pruneExceptionEdges: Boolean,
     private val useFastComputeExceptionHandlers: Boolean,
     private val useFastMergeControlFlowEdge: Boolean,
-    private val newFrame: (Int, Int) -> F
+    private val newFrame: (Int, Int) -> F,
+    private val mergePostStoreExceptionEdges: Boolean = false
 ) {
     private val nInsns = method.instructions.size()
     private val frames: Array<Frame<V>?> = arrayOfNulls(nInsns)
@@ -117,23 +118,31 @@ abstract class FastAnalyzer<V : Value, F : Frame<V>>(
         // So, unless we have a store operation, anything we change on stack would be lost,
         // and there's no need to analyze exception handler again.
         // Add an exception edge from TCB start to make sure handler itself is still visited.
+        val isLocalStore = insnOpcode in Opcodes.ISTORE..Opcodes.ASTORE || insnOpcode == Opcodes.IINC
         if (!pruneExceptionEdges ||
-            insnOpcode in Opcodes.ISTORE..Opcodes.ASTORE ||
-            insnOpcode == Opcodes.IINC ||
+            isLocalStore ||
             isTcbStart[insnIndex]
         ) {
             handlers[insnIndex]?.forEach { tcb ->
                 val exnType = Type.getObjectType(tcb.type ?: "java/lang/Throwable")
                 val jump = tcb.handler.indexOf()
 
-                handler.init(currentlyAnalyzing)
-                if (handler.maxStackSize > 0) {
-                    handler.clearStack()
-                    handler.push(interpreter.newExceptionValue(tcb, handler, exnType))
+                mergeExceptionEdge(jump, currentlyAnalyzing, handler, tcb, exnType)
+                // TODO Matt: explain why post-store frames must also be merged into handlers to match ASM ClassWriter COMPUTE_FRAMES (see KT-47851)
+                if (mergePostStoreExceptionEdges && isLocalStore) {
+                    mergeExceptionEdge(jump, current, handler, tcb, exnType)
                 }
-                mergeControlFlowEdge(jump, handler)
             }
         }
+    }
+
+    private fun mergeExceptionEdge(jump: Int, source: F, handler: F, tcb: TryCatchBlockNode, exnType: Type) {
+        handler.init(source)
+        if (handler.maxStackSize > 0) {
+            handler.clearStack()
+            handler.push(interpreter.newExceptionValue(tcb, handler, exnType))
+        }
+        mergeControlFlowEdge(jump, handler)
     }
 
     private fun checkAssertions() {

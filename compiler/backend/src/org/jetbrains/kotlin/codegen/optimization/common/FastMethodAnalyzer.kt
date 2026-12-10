@@ -44,10 +44,12 @@ class FastMethodAnalyzer<V : Value>
     method: MethodNode,
     interpreter: Interpreter<V>,
     pruneExceptionEdges: Boolean = false,
+    mergePostStoreExceptionEdges: Boolean = false,
     newFrame: (Int, Int) -> Frame<V> = { nLocals, nStack -> Frame<V>(nLocals, nStack) }
 ) : FastAnalyzer<V, Frame<V>>(
     owner, method, interpreter, pruneExceptionEdges,
     useFastComputeExceptionHandlers = false,
     useFastMergeControlFlowEdge = false,
-    newFrame
+    newFrame,
+    mergePostStoreExceptionEdges = mergePostStoreExceptionEdges
 )

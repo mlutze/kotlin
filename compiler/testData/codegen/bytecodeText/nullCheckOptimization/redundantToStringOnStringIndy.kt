@@ -9,4 +9,4 @@ fun testRequireTemplate(cond: Boolean, x: Int) {
 }
 
 // 2 INVOKEDYNAMIC makeConcat
-// 2 INVOKEVIRTUAL java/lang/Object\.toString
+// 0 INVOKEVIRTUAL java/lang/Object\.toString

@@ -21,6 +21,8 @@ import org.jetbrains.kotlin.codegen.inline.ReifiedTypeInliner
 import org.jetbrains.kotlin.codegen.intrinsics.IntrinsicMethods
 import org.jetbrains.kotlin.codegen.linkWithLabel
 import org.jetbrains.kotlin.codegen.optimization.boxing.InlineClassUnboxer
+import org.jetbrains.kotlin.codegen.optimization.common.FastMethodAnalyzer
+import org.jetbrains.kotlin.codegen.optimization.common.OptimizationBasicInterpreter
 import org.jetbrains.kotlin.codegen.optimization.common.StrictBasicValue
 import org.jetbrains.kotlin.codegen.optimization.common.debugText
 import org.jetbrains.kotlin.codegen.optimization.common.isInsn
@@ -74,6 +76,7 @@ class RedundantNullCheckMethodTransformer(private val inlineClassUnboxer: Inline
                     insn.isCheckNotNull() -> frame.top()
                     insn.isCheckNotNullWithMessage() -> frame.peek(1)
                     insn.isCheckExpressionValueIsNotNull() -> frame.peek(1)
+                    insn.isObjectOrStringToString() -> frame.top()
                     else -> null
                 } as? StrictBasicValue ?: continue
 
@@ -90,15 +93,24 @@ class RedundantNullCheckMethodTransformer(private val inlineClassUnboxer: Inline
                     opcode == Opcodes.INSTANCEOF ||
                     isCheckNotNull() ||
                     isCheckNotNullWithMessage() ||
-                    isCheckExpressionValueIsNotNull()
+                    isCheckExpressionValueIsNotNull() ||
+                    isObjectOrStringToString()
 
         private fun transformTrivialChecks(nullabilityMap: Map<AbstractInsnNode, StrictBasicValue>) {
+            val redundantToStrings = findStringTypedToStrings(nullabilityMap)
             for ([insn, value] in nullabilityMap) {
                 val nullability = value.getNullability()
                 when (insn.opcode) {
                     Opcodes.IFNULL -> transformTrivialNullJump(insn as JumpInsnNode, nullability == Nullability.NULL)
                     Opcodes.IFNONNULL -> transformTrivialNullJump(insn as JumpInsnNode, nullability == Nullability.NOT_NULL)
                     Opcodes.INSTANCEOF -> transformInstanceOf(insn as TypeInsnNode, nullability, value)
+
+                    Opcodes.INVOKEVIRTUAL -> {
+                        if (insn in redundantToStrings) {
+                            changes = true
+                            methodNode.instructions.remove(insn)
+                        }
+                    }
 
                     Opcodes.INVOKESTATIC -> {
                         when {
@@ -109,6 +121,33 @@ class RedundantNullCheckMethodTransformer(private val inlineClassUnboxer: Inline
                             insn.isCheckExpressionValueIsNotNull() ->
                                 transformTrivialCheckExpressionValueIsNotNull(insn, nullability)
                         }
+                    }
+                }
+            }
+        }
+
+        // TODO Matt: explain why we verify stack types with OptimizationBasicInterpreter and mergePostStoreExceptionEdges instead of trusting NullabilityInterpreter's pre-CHECKCAST type
+        private fun findStringTypedToStrings(nullabilityMap: Map<AbstractInsnNode, StrictBasicValue>): Set<AbstractInsnNode> {
+            val candidates = HashSet<AbstractInsnNode>()
+            for ([insn, value] in nullabilityMap) {
+                if (insn.isObjectOrStringToString() && value.getNullability() == Nullability.NOT_NULL) {
+                    candidates.add(insn)
+                }
+            }
+            if (candidates.isEmpty()) return emptySet()
+
+            val frames = FastMethodAnalyzer(
+                internalClassName,
+                methodNode,
+                OptimizationBasicInterpreter(),
+                mergePostStoreExceptionEdges = true
+            ).analyze()
+            val insns = methodNode.instructions.toArray()
+            return buildSet {
+                for (i in insns.indices) {
+                    val insn = insns[i]
+                    if (insn in candidates && frames[i]?.top()?.type == AsmTypes.JAVA_STRING_TYPE) {
+                        add(insn)
                     }
                 }
             }
@@ -496,6 +535,13 @@ internal fun AbstractInsnNode.isCheckExpressionValueIsNotNull() =
         owner == IntrinsicMethods.INTRINSICS_CLASS_NAME &&
                 (name == "checkExpressionValueIsNotNull" || name == "checkNotNullExpressionValue") &&
                 desc == "(Ljava/lang/Object;Ljava/lang/String;)V"
+    }
+
+internal fun AbstractInsnNode.isObjectOrStringToString() =
+    isInsn<MethodInsnNode>(Opcodes.INVOKEVIRTUAL) {
+        (owner == AsmTypes.OBJECT_TYPE.internalName || owner == AsmTypes.JAVA_STRING_TYPE.internalName) &&
+                name == "toString" &&
+                desc == "()Ljava/lang/String;"
     }
 
 internal fun AbstractInsnNode.isThrowIntrinsic() =

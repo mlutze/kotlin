@@ -25,8 +25,8 @@ fun testChainedToString(s: String): Nothing = error(s.toString())
 
 fun testSafeCallTemplate(x: String?): String = x?.let { "hello: $it" } ?: "none"
 
-// 7 INVOKEVIRTUAL java/lang/Object\.toString
-// 2 INVOKEVIRTUAL java/lang/String\.toString
+// 0 INVOKEVIRTUAL java/lang/Object\.toString
+// 0 INVOKEVIRTUAL java/lang/String\.toString
 // 3 INVOKEVIRTUAL java/lang/StringBuilder\.toString
 // 1 IFNULL
-// 1 IFNONNULL
+// 0 IFNONNULL

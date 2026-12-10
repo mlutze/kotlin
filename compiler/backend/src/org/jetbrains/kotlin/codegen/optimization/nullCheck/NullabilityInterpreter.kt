@@ -23,9 +23,11 @@ import org.jetbrains.kotlin.codegen.optimization.common.OptimizationBasicInterpr
 import org.jetbrains.kotlin.codegen.optimization.common.StrictBasicValue
 import org.jetbrains.kotlin.codegen.pseudoInsns.PseudoInsn
 import org.jetbrains.kotlin.codegen.pseudoInsns.isPseudo
+import org.jetbrains.kotlin.resolve.jvm.AsmTypes
 import org.jetbrains.org.objectweb.asm.Opcodes
 import org.jetbrains.org.objectweb.asm.Type
 import org.jetbrains.org.objectweb.asm.tree.AbstractInsnNode
+import org.jetbrains.org.objectweb.asm.tree.InvokeDynamicInsnNode
 import org.jetbrains.org.objectweb.asm.tree.MethodInsnNode
 import org.jetbrains.org.objectweb.asm.tree.TypeInsnNode
 import org.jetbrains.org.objectweb.asm.tree.analysis.BasicValue
@@ -95,10 +97,30 @@ class NullabilityInterpreter(private val inlineClassUnboxer: InlineClassUnboxer)
                 NotNullBasicValue(resultType)
             insn.isPseudo(PseudoInsn.AS_NOT_NULL) ->
                 NotNullBasicValue(values[0].type)
+            insn.isNonNullStringProducer() ->
+                NotNullBasicValue(resultType)
             else ->
                 defaultResult
         }
     }
+
+    // TODO Matt: explain why StringBuilder.toString() and StringConcatFactory calls are guaranteed non-null
+    private fun AbstractInsnNode.isNonNullStringProducer(): Boolean =
+        isStringBuilderToString() || isStringConcatFactoryCall()
+
+    private fun AbstractInsnNode.isStringBuilderToString(): Boolean =
+        this is MethodInsnNode &&
+                opcode == Opcodes.INVOKEVIRTUAL &&
+                owner == "java/lang/StringBuilder" &&
+                name == "toString" &&
+                desc == "()Ljava/lang/String;"
+
+    private fun AbstractInsnNode.isStringConcatFactoryCall(): Boolean =
+        this is InvokeDynamicInsnNode &&
+                bsm.tag == Opcodes.H_INVOKESTATIC &&
+                bsm.owner == "java/lang/invoke/StringConcatFactory" &&
+                (bsm.name == "makeConcatWithConstants" || bsm.name == "makeConcat") &&
+                Type.getReturnType(desc) == AsmTypes.JAVA_STRING_TYPE
 
     override fun merge(v: BasicValue, w: BasicValue): BasicValue =
         when {
